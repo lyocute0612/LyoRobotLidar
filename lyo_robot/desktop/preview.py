@@ -5,14 +5,16 @@ from time import monotonic
 
 import cairo
 import numpy as np
-from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CompressedImage, LaserScan, PointCloud2
 from std_msgs.msg import Int32MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from ..camera import FrameRate
 from ..ros_runtime import stamp_ns
-from ..topics import RGB, RGB_PREVIEW, STABLE_SCAN
+from ..topics import DEPTH, RGB, RGB_PREVIEW, STABLE_SCAN
+from ..vision.color_line import sample_hsv
 from . import MAP_VIEWS
 from .geometry import grid_to_world, map_pixels, orientation_yaw, preview_paths, project_cloud, sample_cloud, world_to_grid
 from .toolkit import Gdk, GdkPixbuf, GLib
@@ -70,7 +72,9 @@ class PreviewMixin:
     def change_view(self, combo):
         self.release_joy()
         self.mode = combo.get_active_id() or "camera"
-        self.drag = self.map_zone = self.map_drag = None
+        self.line_calibrating = False
+        self.line_sample = None
+        self.drag = self.image_zone = self.map_zone = self.map_drag = None
         self.pose_drag = None
         if (self.pose_tool == "amcl" and self.mode != "plan"
                 or self.pose_tool == "resume" and self.mode != "archive"):
@@ -82,6 +86,10 @@ class PreviewMixin:
         self.zoom_in.set_visible(camera_view)
         self.zoom_out.set_visible(camera_view)
         self.amcl_place.set_visible(self.mode == "plan")
+        self.line_tools.set_visible(self.mode == "line")
+        self.map3d_tools.set_visible(self.mode == "map3d")
+        self.watch_camera_pairs(self.mode == "camera")
+        self.calibrate_line.set_label("Chọn màu vạch")
         if camera_view and not self.camera_feeds:
             self.fast_frame_time = -100000.0
             self.camera_feeds = [
@@ -106,12 +114,50 @@ class PreviewMixin:
         if self.mode == "map3d" and self.cloud_feed is None:
             self.cloud_feed = self.node.create_subscription(PointCloud2, "/x3_rgbd/cloud_map",
                                                             self.receive_cloud, self.map_qos)
+            self.next_map_request = 0.0
         elif self.mode != "map3d" and self.cloud_feed is not None:
             self.node.destroy_subscription(self.cloud_feed)
             self.cloud_feed = None
+        self.select_vision()
         self.preview.queue_draw()
 
+    def receive_color(self, message):
+        self.mark("camera")
+        if self.depth_feed is not None:
+            self.receive_pair_half(message, 0)
+
+    def receive_pair_half(self, message, index):
+        stamp = stamp_ns(message.header)
+        if not stamp:
+            return
+        key = (stamp, message.header.frame_id)
+        current, other = self.pair_stamps[index], self.pair_stamps[1 - index]
+        if key in other:
+            del other[key]
+            self.pairs_in.record(monotonic())
+        else:
+            current[key] = None
+            if len(current) > 12:
+                del current[next(iter(current))]
+
+    def watch_camera_pairs(self, enabled):
+        if enabled and self.depth_feed is None:
+            self.depth_feed = self.node.create_subscription(
+                CompressedImage, f"{DEPTH}/compressedDepth", lambda msg: self.receive_pair_half(msg, 1),
+                qos_profile_sensor_data)
+        elif not enabled and self.depth_feed is not None:
+            self.node.destroy_subscription(self.depth_feed)
+            self.depth_feed = None
+            self.pair_stamps = ({}, {})
+            self.pairs_in = FrameRate()
+
+    def receive_camera_rates(self, message):
+        if len(message.data) == 3 and all(math.isfinite(x) and x >= 0 for x in message.data):
+            self.pi_camera_rates = tuple(message.data)
+            self.mark("pi_rates")
+
     def fast_preview(self, message):
+        self.preview_in.record(monotonic())
         if self.preview_frame(message):
             self.fast_frame_time = monotonic()
 
@@ -151,23 +197,25 @@ class PreviewMixin:
             else:
                 self.draw_grid(context, width, height)
             return
-        if self.frame is None or monotonic() - self.frame_time > 3:
+        frame = self.line_sample or self.frame
+        if frame is None or (self.line_sample is None and monotonic() - self.frame_time > 3):
             self.image_zone = None
             self.draw_placeholder(context, width, height, "Đang chờ ảnh")
             return
-        image_w, image_h = self.frame.get_width(), self.frame.get_height()
+        image_w, image_h = frame.get_width(), frame.get_height()
         scale = min(width / image_w, height / image_h) * self.camera_zoom
         self.image_zone = ((width - image_w * scale) / 2, (height - image_h * scale) / 2, scale)
         x, y, scale = self.image_zone
         context.save()
         context.translate(x, y)
         context.scale(scale, scale)
-        Gdk.cairo_set_source_pixbuf(context, self.frame, 0, 0)
+        Gdk.cairo_set_source_pixbuf(context, frame, 0, 0)
         context.paint()
-        if self.rendered_stamp != self.frame_stamp:
+        if self.line_sample is None and self.rendered_stamp != self.frame_stamp:
             self.rendered_stamp = self.frame_stamp
-            self.render_times.append(monotonic())
-        self.draw_overlay(context, image_w, image_h, scale)
+            self.render_rate.record(monotonic())
+        if not self.line_calibrating:
+            self.draw_overlay(context, image_w, image_h, scale)
         context.restore()
         if self.drag:
             x1, y1, x2, y2 = self.drag
@@ -337,8 +385,10 @@ class PreviewMixin:
         if self.mode in MAP_VIEWS and event.button == 1:
             self.map_drag = (event.x, event.y, event.x, event.y)
             return True
-        if self.mode != "kcf" or not self.image_zone or event.button != 1:
+        if not (self.mode == "kcf" or self.line_calibrating) or not self.image_zone or event.button != 1:
             return False
+        if self.line_calibrating:
+            self.line_sample = self.frame
         self.drag = (event.x, event.y, event.x, event.y)
         return True
 
@@ -374,19 +424,35 @@ class PreviewMixin:
             if self.mode == "plan" and math.hypot(event.x - x, event.y - y) < 6:
                 self.pick_plan_point(event.x, event.y)
             return
+        if event.button != 1:
+            return
         if not self.drag or not self.image_zone:
             self.drag = None
+            self.line_sample = None
             return
         x1, y1, _, _ = self.drag
         self.drag = None
         x, y, scale = self.image_zone
-        w, h = self.frame.get_width(), self.frame.get_height()
+        frame = self.line_sample or self.frame
+        self.line_sample = None
+        w, h = frame.get_width(), frame.get_height()
         left = max(0, min(w, math.floor((min(x1, event.x) - x) / scale)))
         right = max(0, min(w, math.ceil((max(x1, event.x) - x) / scale)))
         top = max(0, min(h, math.floor((min(y1, event.y) - y) / scale)))
         bottom = max(0, min(h, math.ceil((max(y1, event.y) - y) / scale)))
         if right-left >= 8 and bottom-top >= 8:
-            self.roi.publish(Int32MultiArray(data=[left, top, right-left, bottom-top]))
+            if self.line_calibrating:
+                stride, channels = frame.get_rowstride(), frame.get_n_channels()
+                pixels = np.ndarray((h, w, 3), dtype=np.uint8, buffer=frame.get_pixels(),
+                                    strides=(stride, channels, 1))
+                try:
+                    self.save_line_profile(sample_hsv(pixels[top:bottom, left:right]))
+                except ValueError as exc:
+                    self.notice.set_text(str(exc))
+            else:
+                self.roi.publish(Int32MultiArray(data=[left, top, right-left, bottom-top]))
+        elif self.line_calibrating:
+            self.notice.set_text("Kéo để chọn một vùng lớn hơn trong vạch.")
         self.preview.queue_draw()
 
     def zoom_map(self, _, event):

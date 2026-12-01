@@ -1,11 +1,14 @@
 """Name and visible modes of the LyoRobotLidar desktop app."""
 
+from ..topics import VISION_MODES
+
 DESKTOP_NAME = "LyoRobotLidar"
 
 DESKTOP_ID = "org.lyorobot.LyoRobotLidar"
 
 DESKTOP_GROUPS = {
-    "mapping": "Bản đồ 2D và 3D",
+    "mapping2d": "Quét bản đồ 2D",
+    "mapping3d": "Quét và định vị 3D",
     "vision": "Nhận diện và theo dõi",
     "navigation": "AMCL và Nav2 thử tại chỗ",
     "llm": "Hỏi đáp trên máy",
@@ -20,3 +23,4 @@ DESKTOP_VIEWS = {
 }
 
 MAP_VIEWS = ("map2d", "map3d", "plan", "archive")
+AI_VIEWS = (*VISION_MODES, "yolo")

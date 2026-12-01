@@ -75,7 +75,7 @@ from .desktop.jobs import desktop_environment
 from .lidar import lidar, odometry, stable_scan
 from .llm import LLM_MODEL, llm
 from .mapping_2d import archive_live_map, save_live_scan, save_map_command, slam
-from .mapping_3d import rtabmap, rtabmap_guard_prefix
+from .mapping_3d import run_rtabmap
 from .navigation import navigation, navigation_relay
 from .ros_runtime import LAUNCHER_PATH, configure, ros, supervise
 from .teleop import gamepad
@@ -141,6 +141,8 @@ def arguments():
     mapping.add_argument("--orb", action="store_true",
                          help="Use the Astra ORB profile with its own RTAB-Map database.")
     mapping.add_argument("--raw-rgbd", action="store_true", help="Subscribe to the workstation RGB-D decoder.")
+    mapping.add_argument("--localization", action="store_true",
+                         help="Localize on a temporary copy of an existing RTAB-Map database.")
     detector = modes.add_parser("yolo")
     detector.add_argument("--model", default="yolo11n.pt")
     detector.add_argument("--device", default="cpu")
@@ -283,14 +285,11 @@ def main():
     elif args.mode in ("amcl", "nav2"):
         command = navigation(args, state)
     elif args.mode == "rtabmap":
-        command = rtabmap(args)
         try:
-            guard = rtabmap_guard_prefix(state)
+            return run_rtabmap(args, state)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            print(f"Không chuẩn bị được bản sửa RTAB-Map. {exc}", file=sys.stderr)
+            print(f"Không khởi động được RTAB-Map. {exc}", file=sys.stderr)
             return 1
-        if guard:
-            command.append(f"launch_prefix:={guard}")
     elif args.mode == "save-map":
         path = args.path.expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)

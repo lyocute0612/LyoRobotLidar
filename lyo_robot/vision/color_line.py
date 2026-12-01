@@ -12,6 +12,42 @@ HSV_PRESETS = {
 }
 
 
+def valid_hsv(values):
+    if not isinstance(values, (list, tuple)) or len(values) != 6 or any(type(v) is not int for v in values):
+        return False
+    h1, s1, v1, h2, s2, v2 = values
+    return 0 <= h1 <= 179 and 0 <= h2 <= 179 and 0 <= s1 <= s2 <= 255 and 0 <= v1 <= v2 <= 255
+
+
+def sample_hsv(rgb):
+    """Derive thresholds from a selected, unannotated patch of the camera image."""
+    import cv2
+    import numpy as np
+
+    h, s, v = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).reshape(-1, 3).T
+    s_lo, s_hi = np.percentile(s, (10, 90))
+    v_lo, v_hi = np.percentile(v, (10, 90))
+    if np.median(v) < 45:
+        return (0, 0, 0, 179, 255, min(255, max(50, math.ceil(v_hi) + 22)))
+    if np.median(s) < 55:
+        return (0, 0, max(0, math.floor(v_lo) - 28), 179, min(255, math.ceil(s_hi) + 22),
+                min(255, math.ceil(v_hi) + 28))
+
+    # Hue is circular. A red sample can contain values close to both 0 and 179.
+    hue = h[(s >= 50) & (v >= 36)].astype(np.float64)
+    if hue.size < max(1, h.size // 3):
+        raise ValueError("Vùng chọn thiếu màu rõ. Hãy kéo một vùng nhỏ nằm trong vạch.")
+    vector = np.mean(np.exp(hue * (2j * np.pi / 180)))
+    if abs(vector) < .60:
+        raise ValueError("Vùng chọn có nhiều màu. Hãy kéo một vùng nhỏ nằm trong vạch.")
+    center = np.angle(vector) * 180 / (2 * np.pi)
+    low, high = np.percentile((hue - center + 90) % 180 - 90, (10, 90))
+    if high - low > 40:
+        raise ValueError("Vùng chọn có nhiều màu. Hãy kéo một vùng nhỏ nằm trong vạch.")
+    return (math.floor(center + low - 8) % 180, max(40, math.floor(s_lo) - 35),
+            max(25, math.floor(v_lo) - 45), math.ceil(center + high + 8) % 180, 255, 255)
+
+
 def image_offset(x, width):
     return round(2 * float(x) / max(1, width - 1) - 1, 3)
 

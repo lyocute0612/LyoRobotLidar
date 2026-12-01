@@ -29,6 +29,8 @@ class DesktopJobs:
         self.script = LAUNCHER_PATH
         self.jobs = {}
         self.errors = {}
+        self.line_hsv = None
+        self.saved_3d_map = None
         self.log_dir = state / "jobs"
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -39,14 +41,20 @@ class DesktopJobs:
 
     def specs(self, group, map_path):
         work = self.work
-        if group == "mapping":
+        if group == "lidar":
             return {
                 "scan": self.command("scan", "scan-stable"),
                 "odometry": self.command("odometry", "odometry", "--scan-topic", STABLE_SCAN),
-                "slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN),
+            }
+        if group == "mapping2d":
+            return {"slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN)}
+        if group == "mapping3d":
+            database = self.saved_3d_map or self.state / "maps/lyo-3d.db"
+            options = ("--localization",) if self.saved_3d_map else ()
+            return {
                 "rgbd-local": self.command("rgbd-local", "rgbd-local"),
                 "rtabmap": self.command("rtabmap", "rtabmap", "--orb", "--raw-rgbd", "--database",
-                                        self.state / "maps/lyo-3d.db"),
+                                        database, *options),
             }
         if group == "vision":
             mp = work / "x3-vision/advanced-venv/bin/python"
@@ -54,6 +62,8 @@ class DesktopJobs:
             options = {"hands": "hand_landmarker", "face": "face_landmarker", "pose": "pose_landmarker_lite"}
             result = {mode: self.command(mode, mode, "--fps", "5", python=mp)
                       for mode in ("line", "color", "qr")}
+            if self.line_hsv:
+                result["line"].extend(("--hsv", *map(str, self.line_hsv)))
             result["kcf"] = self.command("kcf", "kcf", "--fps", "12", "--image-topic", RGB_PREVIEW, python=mp)
             result.update({
                 mode: self.command(mode, mode, "--fps", "10" if mode == "hands" else "6",
@@ -79,6 +89,9 @@ class DesktopJobs:
         for key, command in self.specs(group, map_path).items():
             if not self.start_job(key, group, command):
                 break
+
+    def owned(self, group):
+        return any(name == group for name, _, _ in self.jobs.values())
 
     def start_job(self, key, group, command):
         if key in self.jobs:

@@ -107,7 +107,7 @@ class MapFilesMixin:
     def begin_map_change(self, continuation):
         slam_job = self.runtime.jobs.get("slam")
         if self.new_map_phase or not slam_job or slam_job[2] is not None or not self.fresh("map", 30):
-            self.notice.set_text("Khởi động nhóm Quét bản đồ và chờ bản đồ 2D sẵn sàng.")
+            self.notice.set_text("Khởi động Quét bản đồ 2D và chờ bản đồ sẵn sàng.")
             return
         self.slam_resume = continuation
         self.new_map_phase = "backup"
@@ -131,11 +131,11 @@ class MapFilesMixin:
 
     def advance_new_map(self, now):
         if self.new_map_phase == "stopping" and "slam" not in self.runtime.jobs:
-            command = self.runtime.specs("mapping", self.map_path)["slam"]
+            command = self.runtime.specs("mapping2d", self.map_path)["slam"]
             if self.slam_resume:
                 graph, pose = self.slam_resume
                 command.extend(("--posegraph", str(graph), "--start-pose", *map(str, pose)))
-            if not self.runtime.start_job("slam", "mapping", command):
+            if not self.runtime.start_job("slam", "mapping2d", command):
                 self.new_map_phase = None
                 self.slam_resume = None
                 self.notice.set_text("Đã lưu bản đồ cũ. SLAM 2D chưa khởi động được, xem Nhật ký.")
@@ -182,3 +182,65 @@ class MapFilesMixin:
 
                 self.background(self.runtime.command("map-save", "save-scan", target), 35, saved)
         dialog.destroy()
+
+    def receive_odom_info(self, message):
+        self.odometry_info = (message.lost, message.features)
+        self.mark("rgbd_info")
+
+    def receive_localization(self, _):
+        if self.runtime.saved_3d_map:
+            self.mark("localized_3d")
+
+    def receive_3d_map_info(self, message):
+        if message.ref_id > 0 and message.ref_id != self.map3d_node_id:
+            self.map3d_node_id = message.ref_id
+            self.mark("map3d_update")
+
+    def choose_saved_3d(self, _):
+        dialog = Gtk.FileChooserNative.new("Định vị trên bản đồ 3D đã lưu", self, Gtk.FileChooserAction.OPEN,
+                                           "Mở", "Hủy")
+        folder = self.state / "maps"
+        folder.mkdir(exist_ok=True)
+        dialog.set_current_folder(str(folder))
+        db_filter = Gtk.FileFilter()
+        db_filter.set_name("Bản đồ RTAB-Map (.db)")
+        db_filter.add_pattern("*.db")
+        dialog.add_filter(db_filter)
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                self.change_3d_source(Path(dialog.get_filename()))
+        finally:
+            dialog.destroy()
+
+    def use_live_3d(self, _):
+        self.change_3d_source(None)
+
+    def change_3d_source(self, path):
+        if self.runtime.owned("mapping3d"):
+            self.notice.set_text("Dừng nhóm Quét và định vị 3D trước khi đổi bản đồ.")
+            return
+        if self.external("mapping3d", set(self.node.get_node_names())):
+            self.notice.set_text("Một phiên 3D đang chạy ngoài Lyo.")
+            return
+        self.runtime.saved_3d_map = path
+        self.cloud = None
+        self.start_group("mapping3d")
+        self.preview.queue_draw()
+
+    def map3d_status(self):
+        saved = self.runtime.saved_3d_map
+        if not self.fresh("rgbd_info"):
+            if self.cloud is not None:
+                return "Đang xem bản đồ 3D gần nhất · chưa nhận vị trí từ camera"
+            return "Đang chờ bản đồ và dữ liệu camera 3D"
+        lost, features = self.odometry_info
+        if lost:
+            reason = "Camera thiếu chi tiết hoặc thiếu sáng" if features < 15 else "Hãy di chuyển camera chậm hơn"
+            view = " · đang xem bản đồ gần nhất" if self.cloud is not None else ""
+            return f"Mất theo dõi · {reason}{view}"
+        if saved:
+            return ("Đã nhận vị trí trên bản đồ 3D" if self.fresh("localized_3d", 20)
+                    else "Camera đang theo dõi · đang tìm vị trí trên bản đồ đã lưu")
+        if self.fresh("map3d_update", 8):
+            return "Đang quét 3D · bản đồ vừa cập nhật"
+        return "Đang theo dõi camera · chưa có bản đồ mới"

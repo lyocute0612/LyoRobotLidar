@@ -1,9 +1,11 @@
 """RTAB-Map launch configuration and the compatibility guard for old maps."""
 
+from contextlib import closing
 from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 
@@ -91,8 +93,18 @@ def rtabmap_guard_prefix(state):
     return shlex.join(("sh", "-c", command, "lyo-rtabmap", str(guard)))
 
 
-def rtabmap(args):
-    database = args.database.expanduser().resolve()
+def snapshot_database(source, target):
+    """Read the original database through SQLite, including any committed WAL data."""
+    uri = f"{source.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as original:
+        if original.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND lower(name)='node'").fetchone() is None:
+            raise ValueError("Tệp đã chọn không có dữ liệu bản đồ RTAB-Map.")
+        with closing(sqlite3.connect(target)) as copy:
+            original.backup(copy)
+
+
+def rtabmap(args, database=None):
+    database = database or args.database.expanduser().resolve()
     database.parent.mkdir(parents=True, exist_ok=True)
     rgb, depth, info = (LOCAL_RGB, LOCAL_DEPTH, LOCAL_INFO) if args.raw_rgbd else (RGB, DEPTH, CAMERA_INFO)
     command = ros(
@@ -104,6 +116,8 @@ def rtabmap(args):
         "approx_sync_max_interval:=0.045",
         "qos:=1", "rtabmap_viz:=false", "rviz:=false", f"database_path:={database}",
     )
+    if args.localization:
+        command.append("localization:=true")
     if args.orb:
         # The Astra bridge stamps RGB, depth and camera info identically.
         # Keep binary descriptors and share features between odometry and mapping.
@@ -116,3 +130,38 @@ def rtabmap(args):
             "--RGBD/LinearUpdate 0.08 --RGBD/AngularUpdate 0.12"
         ))
     return command
+
+
+def run_rtabmap(args, state):
+    guard = rtabmap_guard_prefix(state)
+
+    def build_command(database=None):
+        command = rtabmap(args, database)
+        if guard:
+            command.append(f"launch_prefix:={guard}")
+        return command
+
+    if not args.localization:
+        command = build_command()
+        os.execvp(command[0], command)
+
+    # RTAB-Map can write metadata even in localization mode. Run on a copy.
+    with tempfile.TemporaryDirectory(prefix="localization-", dir=state) as scratch:
+        database = Path(scratch) / "map.db"
+        try:
+            snapshot_database(args.database.expanduser(), database)
+        except sqlite3.Error as exc:
+            raise ValueError(f"Không đọc được bản đồ 3D. {exc}") from exc
+        with subprocess.Popen(build_command(database)) as launch:
+            try:
+                return launch.wait()
+            except KeyboardInterrupt:
+                try:
+                    return launch.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    launch.terminate()
+                    try:
+                        return launch.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        launch.kill()
+                        return launch.wait()

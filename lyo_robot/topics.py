@@ -2,6 +2,7 @@
 
 RGB = "/x3/rgbd/color"
 RGB_PREVIEW = f"{RGB}/preview/compressed"
+CAMERA_RATES = "/x3/rgbd/rates"
 DEPTH = "/x3/rgbd/depth"
 CAMERA_INFO = "/x3/rgbd/camera_info"
 STABLE_SCAN = "/x3/scan/stable"

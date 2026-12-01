@@ -219,20 +219,20 @@ Categories=Science;
 DESKTOP
 ```
 
-Tìm **LyoRobotLidar** trong danh sách ứng dụng. Bấm **Chạy** ở nhóm cần dùng hoặc **Khởi động tất cả** nếu đã cài các nhóm AI. **Nhật ký** mở thư mục log theo từng chức năng. Dùng **Dừng** ở nhóm tương ứng khi cần đóng tiến trình do Lyo khởi động.
+Tìm **LyoRobotLidar** trong danh sách ứng dụng. Bấm **Chạy chế độ đang xem** hoặc **Chạy** cạnh nhóm cần dùng. **Nhật ký** mở thư mục log theo từng chức năng. **Dừng** đóng nhóm tương ứng. Mỗi lúc Lyo chạy một chế độ nhận diện. Đổi chế độ sẽ chuyển bộ xử lý, còn chuyển sang Camera hoặc Bản đồ sẽ dừng nhận diện. Sau khi bấm **Dừng**, bấm **Chạy** để bật lại nhận diện.
 
 ## 4. Chạy từng chức năng trong Lyo
 
 | Chức năng | Cách dùng |
 | --- | --- |
-| Camera Orbbec | Chọn **Camera**. Dùng **+**, **−** hoặc con lăn để zoom, **Căn lại** để về khung ban đầu. |
-| SLAM 2D | Chạy **Bản đồ 2D và 3D** rồi chọn **Bản đồ 2D**. Di chuyển xe bằng tay chậm để LiDAR quan sát các vùng mới. Điểm cam là dữ liệu quét trực tiếp. |
+| Camera Orbbec | Chọn **Camera**. Dùng **+**, **−** hoặc con lăn để zoom, **Căn lại** để về khung ban đầu. Xem tốc độ cảm biến, tốc độ gửi ở Pi, tốc độ nhận trên Ubuntu và tốc độ vẽ trong Lyo ngay phía trên ảnh. |
+| SLAM 2D | Chọn **Bản đồ 2D** rồi bấm **Chạy chế độ đang xem**. Di chuyển xe bằng tay chậm để LiDAR quan sát các vùng mới. Điểm cam là dữ liệu quét trực tiếp. |
 | Lưu và mở bản đồ 2D | **Lưu bản đồ 2D** lưu `.yaml`, `.png`, `.posegraph` và `.data` cùng tên. **Mở bản đồ đã lưu** xem lại tệp `.yaml`. |
 | Quét mới hoặc quét tiếp | Khi bản đồ trực tiếp đã có dữ liệu, chọn **Quét bản đồ mới** hoặc **Quét tiếp bản đồ đã lưu**. Nếu quét tiếp, chọn bản đồ có dữ liệu SLAM đi kèm, rồi nhấn tại vị trí hiện tại của xe và kéo theo hướng đầu xe. Lyo tự lưu phiên hiện tại trước khi chuyển. |
-| Bản đồ 3D | Chạy **Bản đồ 2D và 3D**, chọn **Bản đồ 3D**. Kéo để xoay, cuộn để zoom. RTAB-Map mở lại tệp `work/x3-control/maps/lyo-3d.db` khi khởi động lại nhóm. |
-| AMCL | Giữ nhóm bản đồ chạy để có scan và odometry. Bấm **Chọn bản đồ Nav2**, chọn `.yaml`, rồi khởi động nhóm **AMCL và Nav2 thử tại chỗ**. Nếu nhóm đang chạy, dừng và chạy lại để nạp bản đồ mới chọn. Vào **Tính đường → Đặt vị trí AMCL**, nhấn vị trí thật của xe, kéo theo hướng đầu xe và thả. |
+| Bản đồ 3D | Chọn **Bản đồ 3D**, rồi bấm **Chạy chế độ đang xem** để quét tiếp vào `work/x3-control/maps/lyo-3d.db`. Kéo để xoay, cuộn để zoom. Muốn mở bản đồ khác, dừng nhóm 3D rồi bấm **Định vị trên bản đồ 3D đã lưu** và chọn tệp `.db`. Lyo mở bản sao tạm để giữ nguyên tệp gốc. |
+| AMCL | Bấm **Chọn bản đồ Nav2**, chọn `.yaml`, rồi khởi động nhóm **AMCL và Nav2 thử tại chỗ**. Lyo tự khởi động scan và odometry nếu cần. Nếu nhóm đang chạy, dừng và chạy lại để nạp bản đồ mới chọn. Vào **Tính đường → Đặt vị trí AMCL**, nhấn vị trí thật của xe, kéo theo hướng đầu xe và thả. |
 | Nav2 | Trong **Tính đường**, bấm ô trống làm điểm đầu, sau đó bấm ô đích để xem đường tính được. |
-| Bám vạch, màu và QR | Chạy **Nhận diện và theo dõi**, chọn **Nhận diện vạch**, **Theo dõi màu** hoặc **Đọc mã QR**. Cấu hình mặc định tìm vạch vàng và vật màu đỏ. |
+| Bám vạch, màu và QR | Chọn **Nhận diện vạch**, **Theo dõi màu** hoặc **Đọc mã QR**. Mặc định Lyo tìm vạch vàng và vật màu đỏ. Trong **Nhận diện vạch**, bấm **Chọn màu vạch** và kéo một vùng nằm bên trong vạch. Lyo lưu màu cho lần mở sau. Bấm **Dùng màu mặc định** để quay về vạch vàng. |
 | KCF | Chọn **Theo dõi KCF** rồi kéo một khung bao quanh vật thể trên ảnh. Kéo lại nếu mất mục tiêu. |
 | MediaPipe và YOLO | Chọn **Bàn tay**, **Khuôn mặt**, **Tư thế** hoặc **Vật thể YOLO** trong nhóm nhận diện. |
 | LLM | Chạy **Hỏi đáp trên máy**, nhập câu hỏi rồi bấm **Hỏi Lyo**. Ví dụ “LiDAR đo gần nhất bao nhiêu ở phía trước?” |
@@ -326,9 +326,10 @@ python3 rosmaster_x3.py --udp-only llm "LiDAR đo được gì phía trước?"
 ## 6. Kiểm tra lỗi thường gặp
 
 - **Ubuntu không thấy LiDAR hoặc Orbbec.** Kiểm tra hai máy cùng Wi-Fi hoặc LAN, dùng cùng miền ROS 20 và Fast DDS. Trong Docker dùng `--network host`. Kiểm tra `/scan` trên Pi trước khi kiểm tra Ubuntu. Với camera, kiểm tra cả topic màu và độ sâu. Dùng nút **Nhật ký** nếu nhóm trên Ubuntu báo dừng.
-- **Có `/scan` nhưng thiếu `/odom`.** Kiểm tra RF2O đã được tìm thấy qua `ros2 pkg prefix rf2o_laser_odometry`, và `scan-stable` đang phát `/x3/scan/stable`. Khi dùng Lyo, nhóm bản đồ tự khởi động cả hai tiến trình.
-- **Có ảnh màu nhưng bản đồ 3D ít cập nhật.** Kiểm tra luồng độ sâu và thử ở nơi đủ sáng, có đồ vật hoặc bề mặt dễ phân biệt trên ảnh. Lyo giữ phần bản đồ đã nhận khi RTAB-Map thiếu dữ liệu mới.
-- **Mở bản đồ 3D cũ.** Giữ tệp `lyo-3d.db` và chỉ mở bằng một tiến trình RTAB-Map tại một thời điểm. Với RTAB-Map 0.23.14, Lyo tự biên dịch bản sửa khi khởi động lần đầu. Nếu bước đó lỗi, xem `work/x3-control/jobs/rtabmap.log` và kiểm tra `build-essential`, `pkg-config`, `libopencv-dev` và `libpcl-dev`.
+- **Có `/scan` nhưng thiếu `/odom`.** Kiểm tra RF2O qua `ros2 pkg prefix rf2o_laser_odometry`, và `scan-stable` đang phát `/x3/scan/stable`. Khi dùng Lyo, quét 2D và Nav2 dùng chung hai tiến trình này.
+- **Camera báo đang chờ số liệu từ Pi 5.** Dùng cùng phiên bản mã trên Pi và Ubuntu, rồi khởi động lại tiến trình camera trên Pi. Số đo **cảm biến** lấy từ ảnh Orbbec vào cầu RGB-D, **gửi** lấy sau khi nén, **nhận** lấy trên Ubuntu và **hiển thị** đếm hình thực tế Lyo vẽ. Luồng xem nhanh và cặp ảnh RGB-D có tốc độ riêng.
+- **Lyo báo mất theo dõi 3D.** Bật thêm đèn hoặc hướng Orbbec về vùng có chi tiết, rồi di chuyển chậm. Lyo vẫn hiển thị đám mây điểm gần nhất. Khi định vị trên bản đồ đã lưu, Lyo báo đã nhận vị trí sau khi RTAB-Map khớp cảnh hiện tại với bản đồ.
+- **Mở bản đồ 3D cũ.** Dừng nhóm 3D rồi chọn tệp `.db` từ giao diện. Lyo giữ tệp gốc và chạy định vị bằng bản sao. Với RTAB-Map 0.23.14, Lyo tự biên dịch bản sửa khi khởi động lần đầu. Nếu bước đó lỗi, xem `work/x3-control/jobs/rtabmap.log` và kiểm tra `build-essential`, `pkg-config`, `libopencv-dev` và `libpcl-dev`.
 - **Không quét tiếp được bản đồ 2D.** Kiểm tra cặp tệp SLAM `.posegraph` và `.data` nằm bên cạnh cấu hình bản đồ. Lyo tự lưu một bản sao trước khi chuyển bản đồ. Bản sao tự động nằm ở `work/x3-control/maps/luu-tru/`.
 
 ## 7. Mã nguồn và tệp đưa lên GitHub

@@ -1,9 +1,28 @@
 """Orbbec launch, RGB-D synchronization and compressed video relay."""
 
+from collections import deque
 from time import monotonic
 
 from .ros_runtime import ros, spin, stamp_ns
-from .topics import CAMERA_INFO, DEPTH, LOCAL_DEPTH, LOCAL_INFO, LOCAL_RGB, RGB, RGB_PREVIEW
+from .topics import CAMERA_INFO, CAMERA_RATES, DEPTH, LOCAL_DEPTH, LOCAL_INFO, LOCAL_RGB, RGB, RGB_PREVIEW
+
+
+class FrameRate:
+    """Estimate throughput on the local clock without comparing host timestamps."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=240)
+
+    def record(self, now):
+        self.samples.append(now)
+
+    def rate(self, now):
+        while self.samples and now - self.samples[0] > 3:
+            self.samples.popleft()
+        if len(self.samples) < 2 or now - self.samples[-1] > 1:
+            return 0.0
+        span = max(now - .15, self.samples[-1]) - self.samples[0]
+        return (len(self.samples) - 1) / span if span > 0 else 0.0
 
 def camera():
     return ros(
@@ -85,6 +104,7 @@ def bridge():
     from message_filters import ApproximateTimeSynchronizer, Subscriber
     from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+    from std_msgs.msg import Float32MultiArray
 
     rclpy.init()
     node = rclpy.create_node("x3_rgbd_bridge")
@@ -94,6 +114,8 @@ def bridge():
     info_pub = node.create_publisher(CameraInfo, CAMERA_INFO, 2)
     preview_pub = node.create_publisher(
         CompressedImage, RGB_PREVIEW, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+    rates_pub = node.create_publisher(Float32MultiArray, CAMERA_RATES, qos_profile_sensor_data)
+    raw_rate, preview_rate, pair_rate = FrameRate(), FrameRate(), FrameRate()
     inputs = [
         Subscriber(node, Image, "/camera/color/image_raw", qos_profile=qos_profile_sensor_data),
         Subscriber(node, Image, "/camera/depth/image_raw", qos_profile=qos_profile_sensor_data),
@@ -108,6 +130,7 @@ def bridge():
 
     def preview(color):
         nonlocal last_preview_stamp
+        raw_rate.record(monotonic())
         stamp = stamp_ns(color.header)
         # The camera emits at 30 fps. Keep every new color frame for the preview.
         if stamp <= last_preview_stamp or not preview_pub.get_subscription_count():
@@ -122,6 +145,7 @@ def bridge():
             last_preview_stamp = stamp
             preview_pub.publish(CompressedImage(header=color.header, format="bgr8; jpeg compressed bgr8",
                                                 data=jpeg.tobytes()))
+            preview_rate.record(monotonic())
 
     def publish(color, depth, info):
         nonlocal next_pair, last_stamp
@@ -150,7 +174,15 @@ def bridge():
         camera_info = deepcopy(info)
         camera_info.header = header
         info_pub.publish(camera_info)
+        pair_rate.record(monotonic())
+
+    def publish_rates():
+        if rates_pub.get_subscription_count():
+            now = monotonic()
+            rates_pub.publish(Float32MultiArray(data=[stream.rate(now) for stream in
+                                                      (raw_rate, preview_rate, pair_rate)]))
 
     sync.registerCallback(publish)
     inputs[0].registerCallback(preview)
+    node.create_timer(1.0, publish_rates)
     spin(node, rclpy)

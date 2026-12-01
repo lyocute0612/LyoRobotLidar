@@ -1,0 +1,358 @@
+# LyoRobotLidar
+
+Ứng dụng Ubuntu để xem cảm biến, lập bản đồ và thử điều hướng cho ROSMASTER X3. Raspberry Pi 5 đọc YDLIDAR S2 và Orbbec Astra Pro. Máy Ubuntu chạy giao diện Lyo, SLAM 2D, RTAB-Map 3D, AMCL, Nav2 và nhận diện AI.
+
+Phạm vi hiện tại là thử tại chỗ. Odometry trên Ubuntu lấy từ LiDAR qua RF2O. Nav2 tính đường trên một miền ROS riêng và bảng lái hiển thị tín hiệu thử. Điều khiển động cơ và cho xe tự chạy sẽ được tích hợp sau.
+
+| Máy | Môi trường | Công việc |
+| --- | --- | --- |
+| Ubuntu | Ubuntu 22.04 LTS, ROS 2 Humble, Python 3.10 | Giao diện GTK, bản đồ, điều hướng thử và AI |
+| Raspberry Pi 5 | Hệ điều hành 64-bit và container ROS 2 Humble trên Ubuntu 22.04 ARM64 | Driver LiDAR, driver camera và cầu RGB-D |
+
+Hai máy cần ở cùng mạng LAN. Các ví dụ dùng `ROS_DOMAIN_ID=20` cho cảm biến và `85` cho Nav2 thử. Khi chép mã nguồn sang máy khác, giữ `rosmaster_x3.py` và thư mục `lyo_robot/` cạnh nhau.
+
+## 1. Cài trên Ubuntu
+
+Mở Terminal ở thư mục chứa tệp `rosmaster_x3.py`. Cài ROS 2 Humble bằng gói `ros-humble-desktop`. Nếu đã có Humble, cài các gói bổ sung bên dưới. [Hướng dẫn ROS 2 Humble cho Ubuntu 22.04](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html)
+
+```bash
+export LYO_ROOT="$(pwd -P)"
+export LYO_WORK="$LYO_ROOT/work"
+test -f "$LYO_ROOT/rosmaster_x3.py"
+mkdir -p "$LYO_WORK/rf2o_ws/src"
+
+sudo apt update
+sudo apt install git curl cmake pkg-config build-essential \
+  python3-colcon-common-extensions python3-venv python3-yaml \
+  python3-numpy python3-opencv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
+  libboost-dev libeigen3-dev libopencv-dev libpcl-dev \
+  ros-humble-eigen3-cmake-module ros-humble-tf2-geometry-msgs \
+  ros-humble-slam-toolbox ros-humble-navigation2 ros-humble-nav2-bringup \
+  ros-humble-rtabmap-ros ros-humble-image-transport-plugins \
+  ros-humble-sensor-msgs-py ros-humble-cv-bridge ros-humble-message-filters \
+  ros-humble-joy ros-humble-teleop-twist-joy
+```
+
+Biên dịch RF2O để tạo `/odom` từ LiDAR. [Mã nguồn RF2O cho ROS 2](https://github.com/MAPIRlab/rf2o_laser_odometry/tree/ros2)
+
+```bash
+source /opt/ros/humble/setup.bash
+git clone --branch ros2 --depth 1 https://github.com/MAPIRlab/rf2o_laser_odometry.git \
+  "$LYO_WORK/rf2o_ws/src/rf2o_laser_odometry"
+cd "$LYO_WORK/rf2o_ws"
+colcon build --packages-select rf2o_laser_odometry --cmake-args -DCMAKE_BUILD_TYPE=Release
+cd "$LYO_ROOT"
+```
+
+Tạo tệp môi trường mà Lyo sẽ tự nạp khi mở. Nếu đã có `x3-env.sh` cho bản cài đặt của bạn, đoạn lệnh giữ tệp đó.
+
+```bash
+if [ ! -e "$LYO_WORK/x3-env.sh" ]; then
+  cat > "$LYO_WORK/x3-env.sh" <<'BASH'
+lyo_work="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source /opt/ros/humble/setup.bash
+source "$lyo_work/rf2o_ws/install/local_setup.bash"
+export ROS_DOMAIN_ID=20 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+BASH
+fi
+source "$LYO_WORK/x3-env.sh"
+ros2 pkg prefix rf2o_laser_odometry
+ros2 pkg prefix slam_toolbox
+ros2 pkg prefix rtabmap_launch
+```
+
+### Cài nhận diện và hỏi đáp trên máy
+
+Bạn có thể bỏ qua nhóm AI nếu chỉ cần camera và bản đồ. Lyo dùng hai môi trường Python riêng để giữ đúng phiên bản OpenCV cho từng nhóm.
+
+```bash
+mkdir -p "$LYO_WORK/x3-vision/models" "$LYO_WORK/x3-ai"
+python3 -m venv --system-site-packages "$LYO_WORK/x3-vision/advanced-venv"
+python3 -m venv --system-site-packages "$LYO_WORK/x3-ai/venv"
+
+"$LYO_WORK/x3-vision/advanced-venv/bin/python" -m pip install \
+  'numpy<2' 'opencv-contrib-python==4.11.0.86' 'mediapipe==0.10.32'
+
+"$LYO_WORK/x3-ai/venv/bin/python" -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu torch==2.14.1 torchvision==0.29.2
+"$LYO_WORK/x3-ai/venv/bin/python" -m pip install \
+  'numpy<2' 'opencv-python==4.11.0.86' 'ultralytics==8.4.224'
+
+for model in hand_landmarker face_landmarker pose_landmarker_lite; do
+  task="${model%_lite}"
+  curl -fL "https://storage.googleapis.com/mediapipe-models/$task/$model/float16/1/$model.task" \
+    -o "$LYO_WORK/x3-vision/models/$model.task"
+done
+curl -fL https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt \
+  -o "$LYO_WORK/x3-ai/yolo11n.pt"
+```
+
+Nhóm **Hỏi đáp trên máy** cần llama.cpp và mô hình Qwen2.5-1.5B-Instruct GGUF khoảng 1,1 GB. Máy chủ chạy trên Ubuntu tại `127.0.0.1:8080`. [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/b6500), [mô hình Qwen](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF)
+
+```bash
+mkdir -p "$LYO_WORK/x3-llm"
+git clone --depth 1 --branch b6500 https://github.com/ggml-org/llama.cpp.git \
+  "$LYO_WORK/x3-llm/runtime"
+cmake -S "$LYO_WORK/x3-llm/runtime" -B "$LYO_WORK/x3-llm/runtime/build" \
+  -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+cmake --build "$LYO_WORK/x3-llm/runtime/build" --target llama-server --parallel 4
+curl -fL --retry 2 \
+  https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  -o "$LYO_WORK/x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+```
+
+## 2. Chuẩn bị Raspberry Pi 5
+
+### Pi đã có hai container cảm biến
+
+Kiểm tra trạng thái trên Pi. Nếu một trong hai container của bản cài đặt này đang dừng, khởi động container đó.
+
+```bash
+sudo docker ps -a --format '{{.Names}}  {{.Status}}'
+# Nếu đang dừng
+sudo docker start ydlidar-s2
+sudo docker start x3-astra
+```
+
+Khi cả hai chạy, sang phần mở Lyo trên Ubuntu. Mỗi cảm biến chỉ cần một driver đang chạy.
+
+### Pi cài mới bằng Docker
+
+Cài Docker trên hệ điều hành 64-bit của Pi. Chép thư mục dự án lên Pi và mở terminal trong thư mục đó. Cắm LiDAR và Orbbec trước khi tạo container. Liệt kê cổng nối tiếp và chọn đúng cổng của YDLIDAR S2, nhất là khi có cả bo X3 cắm USB. [Hướng dẫn cài Docker Engine](https://docs.docker.com/engine/install/)
+
+```bash
+export LYO_ROOT="$(pwd -P)"
+uname -m
+ls -l /dev/serial/by-id/ /dev/serial/by-path/
+```
+
+Thay `/dev/serial/by-id/DUONG_DAN_LIDAR` bằng cổng vừa tìm được. Nếu hệ thống chỉ có đường dẫn theo cổng vật lý, dùng đường dẫn trong `/dev/serial/by-path/`. Container cần truy cập cổng LiDAR và thiết bị USB của Orbbec. [Image ROS Humble ARM64](https://hub.docker.com/_/ros), [quyền thiết bị của Docker](https://docs.docker.com/reference/cli/docker/container/run/#device-cgroup-rule)
+
+```bash
+LIDAR_DEVICE=/dev/serial/by-id/DUONG_DAN_LIDAR
+test -c "$LIDAR_DEVICE" && sudo docker run -it --name lyo-sensors --network host \
+  --device "$LIDAR_DEVICE:/dev/lidar" \
+  --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb \
+  --device-cgroup-rule 'c 189:* rw' \
+  --mount "type=bind,src=$LYO_ROOT,dst=/lyo,readonly" \
+  ros:humble-ros-base-jammy bash
+```
+
+Biên dịch YDLidar-SDK, driver YDLIDAR nhánh Humble và driver Astra Pro trong container. Driver Orbbec ở bản này kèm OpenNI2 cho ARM64. Lệnh dưới giới hạn số tác vụ biên dịch để Pi dùng ít bộ nhớ hơn. [YDLidar-SDK](https://github.com/YDLIDAR/YDLidar-SDK/tree/V1.2.7), [driver YDLIDAR](https://github.com/YDLIDAR/ydlidar_ros2_driver/tree/humble), [driver Orbbec](https://github.com/orbbec/ros2_astra_camera/tree/f7e71d9ce806e788cb48d8580aac2c778fba4214)
+
+```bash
+apt-get update
+apt-get install -y git cmake pkg-config build-essential python3-colcon-common-extensions \
+  python3-yaml python3-numpy python3-opencv usbutils \
+  libopencv-dev libeigen3-dev libgflags-dev libgoogle-glog-dev libusb-1.0-0-dev libuvc-dev \
+  ros-humble-cv-bridge ros-humble-message-filters ros-humble-image-geometry \
+  ros-humble-image-transport ros-humble-image-publisher ros-humble-camera-info-manager \
+  ros-humble-tf2-eigen ros-humble-tf2-sensor-msgs ros-humble-visualization-msgs
+
+git clone --depth 1 --branch V1.2.7 https://github.com/YDLIDAR/YDLidar-SDK.git /root/YDLidar-SDK
+cmake -S /root/YDLidar-SDK -B /root/YDLidar-SDK/build \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF
+cmake --build /root/YDLidar-SDK/build --parallel 2
+cmake --install /root/YDLidar-SDK/build
+ldconfig
+
+mkdir -p /root/lyo-sensors-ws/src
+cd /root/lyo-sensors-ws
+git clone --depth 1 --branch humble https://github.com/YDLIDAR/ydlidar_ros2_driver.git src/ydlidar_ros2_driver
+git clone https://github.com/orbbec/ros2_astra_camera.git src/ros2_astra_camera
+git -C src/ros2_astra_camera checkout f7e71d9ce806e788cb48d8580aac2c778fba4214
+sed -i '/^set(CMAKE_BUILD_TYPE "Debug")$/d' src/ros2_astra_camera/astra_camera/CMakeLists.txt
+source /opt/ros/humble/setup.bash
+export CMAKE_PREFIX_PATH="/usr/local${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+export LIBRARY_PATH="/usr/local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --parallel-workers 1 \
+  --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
+```
+
+Chạy LiDAR và camera trong **hai phiên terminal của cùng container**. Với một terminal mới trên Pi, dùng `sudo docker exec -it lyo-sensors bash` để vào container. Sau khi Pi khởi động lại, dùng `sudo docker start lyo-sensors` trước khi mở các terminal và chạy lại hai lệnh cảm biến. Nếu cổng USB thay đổi sau khi rút cắm, kiểm tra lại thiết bị đã gán vào container.
+
+```bash
+# Terminal LiDAR, bên trong container
+source /opt/ros/humble/setup.bash
+source /root/lyo-sensors-ws/install/local_setup.bash
+python3 /lyo/rosmaster_x3.py --domain 20 --udp-only lidar --port /dev/lidar
+```
+
+```bash
+# Terminal camera, bên trong container
+source /opt/ros/humble/setup.bash
+source /root/lyo-sensors-ws/install/local_setup.bash
+python3 /lyo/rosmaster_x3.py --domain 20 --udp-only camera
+```
+
+Lệnh `camera` khởi động Astra Pro và cầu ảnh RGB-D. Nếu Astra đã chạy riêng và phát đúng `/camera/color/image_raw`, `/camera/depth/image_raw` và `/camera/color/camera_info`, hãy dùng lệnh `bridge` trong cùng miền ROS để nén và đồng bộ ảnh.
+
+Từ Ubuntu, xác nhận thấy `/scan`, `/x3/rgbd/color/compressed` và `/x3/rgbd/depth/compressedDepth`. `/odom` xuất hiện sau khi RF2O chạy trên Ubuntu. Luồng xem nhanh có ảnh khi Lyo hoặc một trình xem đăng ký nhận. Nhấn `Ctrl+C` để kết thúc lệnh đo tần số quét.
+
+```bash
+cd "$LYO_ROOT"
+source "$LYO_WORK/x3-env.sh"
+python3 rosmaster_x3.py --domain 20 --udp-only status
+ros2 topic hz /scan
+```
+
+Bài thử phần cứng dùng Pi 5 với hai container cảm biến đã chuẩn bị. Công thức dựng một container từ image sạch ở trên dùng cùng các driver và cấu hình cảm biến, chưa được chạy lại trọn vẹn trên một Pi mới.
+
+## 3. Mở Lyo trên Ubuntu
+
+Từ thư mục dự án, chạy `python3 rosmaster_x3.py app --work-dir "$LYO_WORK"`. Khi mở terminal mới, đặt lại `LYO_ROOT` và `LYO_WORK` như ở mục 1. Trên máy đã cài biểu tượng **LyoRobotLidar**, có thể mở bằng biểu tượng đó.
+
+Để tạo biểu tượng trên Ubuntu, chạy một lần từ thư mục dự án.
+
+```bash
+export LYO_ROOT="$(pwd -P)"
+export LYO_WORK="$LYO_ROOT/work"
+mkdir -p "$HOME/.local/share/applications"
+cat > "$HOME/.local/share/applications/org.lyorobot.LyoRobotLidar.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=LyoRobotLidar
+Exec=/usr/bin/python3 "$LYO_ROOT/rosmaster_x3.py" app --work-dir "$LYO_WORK"
+Terminal=false
+Icon=camera-web
+Categories=Science;
+DESKTOP
+```
+
+Tìm **LyoRobotLidar** trong danh sách ứng dụng. Bấm **Chạy** ở nhóm cần dùng hoặc **Khởi động tất cả** nếu đã cài các nhóm AI. **Nhật ký** mở thư mục log theo từng chức năng. Dùng **Dừng** ở nhóm tương ứng khi cần đóng tiến trình do Lyo khởi động.
+
+## 4. Chạy từng chức năng trong Lyo
+
+| Chức năng | Cách dùng |
+| --- | --- |
+| Camera Orbbec | Chọn **Camera**. Dùng **+**, **−** hoặc con lăn để zoom, **Căn lại** để về khung ban đầu. |
+| SLAM 2D | Chạy **Bản đồ 2D và 3D** rồi chọn **Bản đồ 2D**. Di chuyển xe bằng tay chậm để LiDAR quan sát các vùng mới. Điểm cam là dữ liệu quét trực tiếp. |
+| Lưu và mở bản đồ 2D | **Lưu bản đồ 2D** lưu `.yaml`, `.png`, `.posegraph` và `.data` cùng tên. **Mở bản đồ đã lưu** xem lại tệp `.yaml`. |
+| Quét mới hoặc quét tiếp | Khi bản đồ trực tiếp đã có dữ liệu, chọn **Quét bản đồ mới** hoặc **Quét tiếp bản đồ đã lưu**. Nếu quét tiếp, chọn bản đồ có dữ liệu SLAM đi kèm, rồi nhấn tại vị trí hiện tại của xe và kéo theo hướng đầu xe. Lyo tự lưu phiên hiện tại trước khi chuyển. |
+| Bản đồ 3D | Chạy **Bản đồ 2D và 3D**, chọn **Bản đồ 3D**. Kéo để xoay, cuộn để zoom. RTAB-Map mở lại tệp `work/x3-control/maps/lyo-3d.db` khi khởi động lại nhóm. |
+| AMCL | Giữ nhóm bản đồ chạy để có scan và odometry. Bấm **Chọn bản đồ Nav2**, chọn `.yaml`, rồi khởi động nhóm **AMCL và Nav2 thử tại chỗ**. Nếu nhóm đang chạy, dừng và chạy lại để nạp bản đồ mới chọn. Vào **Tính đường → Đặt vị trí AMCL**, nhấn vị trí thật của xe, kéo theo hướng đầu xe và thả. |
+| Nav2 | Trong **Tính đường**, bấm ô trống làm điểm đầu, sau đó bấm ô đích để xem đường tính được. |
+| Bám vạch, màu và QR | Chạy **Nhận diện và theo dõi**, chọn **Nhận diện vạch**, **Theo dõi màu** hoặc **Đọc mã QR**. Cấu hình mặc định tìm vạch vàng và vật màu đỏ. |
+| KCF | Chọn **Theo dõi KCF** rồi kéo một khung bao quanh vật thể trên ảnh. Kéo lại nếu mất mục tiêu. |
+| MediaPipe và YOLO | Chọn **Bàn tay**, **Khuôn mặt**, **Tư thế** hoặc **Vật thể YOLO** trong nhóm nhận diện. |
+| LLM | Chạy **Hỏi đáp trên máy**, nhập câu hỏi rồi bấm **Hỏi Lyo**. Ví dụ “LiDAR đo gần nhất bao nhiêu ở phía trước?” |
+| Tín hiệu lái thử | Khi nhóm AMCL và Nav2 đã chạy, vào **Điều khiển thử**, giữ rồi nhả nút hướng để xem tín hiệu vận tốc. |
+
+Bản đồ mẫu `x3-slam-test.yaml` và `.png` dùng để mở và thử giao diện Nav2. Hãy lập bản đồ tại chỗ để thử AMCL trong phòng của bạn.
+
+## 5. Lệnh riêng trên Ubuntu
+
+Để chạy thủ công, dừng nhóm tương ứng trong Lyo trước. Mỗi dòng khởi động một tiến trình có thể chạy trong terminal riêng. Bắt đầu mỗi terminal từ thư mục dự án rồi nạp môi trường như sau.
+
+```bash
+export LYO_ROOT="$(pwd -P)"
+export LYO_WORK="$LYO_ROOT/work"
+source "$LYO_WORK/x3-env.sh"
+```
+
+### LiDAR, SLAM và bản đồ 3D
+
+Mở các tiến trình theo thứ tự từ trên xuống. Với bản đồ trực tiếp, hai lệnh đầu tạo scan chuẩn hóa và odometry, sau đó chạy SLAM 2D. RTAB-Map dùng luồng RGB-D do `rgbd-local` giải mã.
+
+```bash
+python3 rosmaster_x3.py --udp-only scan-stable
+python3 rosmaster_x3.py --udp-only odometry --scan-topic /x3/scan/stable
+python3 rosmaster_x3.py --udp-only slam --scan-topic /x3/scan/stable
+python3 rosmaster_x3.py --udp-only rgbd-local
+python3 rosmaster_x3.py --udp-only rtabmap --orb --raw-rgbd --database "$LYO_WORK/test-3d.db"
+```
+
+Trong terminal xử lý bản đồ, lưu hoặc tạo bản sao khi SLAM đang chạy.
+
+```bash
+python3 rosmaster_x3.py --udp-only save-scan "$LYO_WORK/maps/phong"
+python3 rosmaster_x3.py --udp-only archive-map "$LYO_WORK/maps/luu-tru"
+```
+
+Để quét tiếp từ bản đồ `phong`, dừng tiến trình SLAM cũ. Thay ba số sau `--start-pose` bằng tọa độ X, Y tính theo mét và góc hướng đầu xe tính theo radian trên bản đồ đã lưu. Đưa vào tên gốc của cặp tệp `.posegraph` và `.data`. Bản sao tự động trong thư mục lưu trữ dùng tên gốc `slam` cạnh `map.yaml`.
+
+```bash
+python3 rosmaster_x3.py --udp-only slam --scan-topic /x3/scan/stable \
+  --posegraph "$LYO_WORK/maps/phong" --start-pose 0.0 0.0 0.0
+```
+
+### AMCL, Nav2 và tay cầm thử
+
+Giữ `scan-stable` và `odometry` đang chạy trên miền 20. Dùng terminal riêng cho cầu chuyển dữ liệu. Chọn `amcl` nếu chỉ cần định vị, hoặc `nav2` nếu muốn tính đường cùng AMCL. Thay ba số ví dụ sau `--initial-pose` bằng vị trí X, Y và hướng thật của xe trên bản đồ. X và Y tính theo mét, góc tính theo radian.
+
+```bash
+python3 rosmaster_x3.py --domain 20 --udp-only nav-relay 85
+
+# Chọn một trong hai lệnh sau, ở terminal khác
+python3 rosmaster_x3.py --domain 85 --udp-only amcl "$LYO_WORK/maps/phong.yaml" --initial-pose 0.0 0.0 0.0
+python3 rosmaster_x3.py --domain 85 --udp-only nav2 "$LYO_WORK/maps/phong.yaml" --initial-pose 0.0 0.0 0.0
+```
+
+Để thử tay cầm đã được Ubuntu nhận, chạy dòng dưới trong miền 85. Dùng `--no-device` khi chỉ cần bộ chuyển đổi từ tín hiệu Joy giả lập. Đầu ra thử là `/x3/teleop/joy_cmd_vel`.
+
+```bash
+python3 rosmaster_x3.py --domain 85 --udp-only gamepad --device 0
+```
+
+### Nhận diện và LLM
+
+```bash
+VISION_PY="$LYO_WORK/x3-vision/advanced-venv/bin/python"
+MODELS="$LYO_WORK/x3-vision/models"
+
+"$VISION_PY" rosmaster_x3.py --udp-only line --preset yellow
+"$VISION_PY" rosmaster_x3.py --udp-only color --preset red
+"$VISION_PY" rosmaster_x3.py --udp-only qr
+"$VISION_PY" rosmaster_x3.py --udp-only kcf --bbox 112 66 72 84
+"$VISION_PY" rosmaster_x3.py --udp-only hands --model "$MODELS/hand_landmarker.task"
+"$VISION_PY" rosmaster_x3.py --udp-only face --model "$MODELS/face_landmarker.task"
+"$VISION_PY" rosmaster_x3.py --udp-only pose --model "$MODELS/pose_landmarker_lite.task"
+"$LYO_WORK/x3-ai/venv/bin/python" rosmaster_x3.py --udp-only yolo \
+  --model "$LYO_WORK/x3-ai/yolo11n.pt" --device cpu
+```
+
+Các lệnh từ `line` đến `pose` nhận thêm `--image-file` để thử trên ảnh có sẵn. Có thể thêm `--output` để lưu ảnh đã đánh dấu. Với KCF, đổi bốn số sau `--bbox` thành tọa độ góc trên trái, chiều rộng và chiều cao của vật thể theo pixel.
+
+```bash
+# Terminal máy chủ LLM
+python3 rosmaster_x3.py llm-serve \
+  --binary "$LYO_WORK/x3-llm/runtime/build/bin/llama-server" \
+  --weights "$LYO_WORK/x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+
+# Terminal gửi câu hỏi
+python3 rosmaster_x3.py --udp-only llm "LiDAR đo được gì phía trước?"
+```
+
+## 6. Kiểm tra lỗi thường gặp
+
+- **Ubuntu không thấy LiDAR hoặc Orbbec.** Kiểm tra hai máy cùng Wi-Fi hoặc LAN, dùng cùng miền ROS 20 và Fast DDS. Trong Docker dùng `--network host`. Kiểm tra `/scan` trên Pi trước khi kiểm tra Ubuntu. Với camera, kiểm tra cả topic màu và độ sâu. Dùng nút **Nhật ký** nếu nhóm trên Ubuntu báo dừng.
+- **Có `/scan` nhưng thiếu `/odom`.** Kiểm tra RF2O đã được tìm thấy qua `ros2 pkg prefix rf2o_laser_odometry`, và `scan-stable` đang phát `/x3/scan/stable`. Khi dùng Lyo, nhóm bản đồ tự khởi động cả hai tiến trình.
+- **Có ảnh màu nhưng bản đồ 3D ít cập nhật.** Kiểm tra luồng độ sâu và thử ở nơi đủ sáng, có đồ vật hoặc bề mặt dễ phân biệt trên ảnh. Lyo giữ phần bản đồ đã nhận khi RTAB-Map thiếu dữ liệu mới.
+- **Mở bản đồ 3D cũ.** Giữ tệp `lyo-3d.db` và chỉ mở bằng một tiến trình RTAB-Map tại một thời điểm. Với RTAB-Map 0.23.14, Lyo tự biên dịch bản sửa khi khởi động lần đầu. Nếu bước đó lỗi, xem `work/x3-control/jobs/rtabmap.log` và kiểm tra `build-essential`, `pkg-config`, `libopencv-dev` và `libpcl-dev`.
+- **Không quét tiếp được bản đồ 2D.** Kiểm tra cặp tệp SLAM `.posegraph` và `.data` nằm bên cạnh cấu hình bản đồ. Lyo tự lưu một bản sao trước khi chuyển bản đồ. Bản sao tự động nằm ở `work/x3-control/maps/luu-tru/`.
+
+## 7. Mã nguồn và tệp đưa lên GitHub
+
+```text
+README.md
+rosmaster_x3.py      Điểm khởi chạy app và các lệnh ROS
+lyo_robot/
+  desktop/           Cửa sổ GTK, bản đồ, camera và thao tác điều hướng
+  vision/            Bám vạch, màu, QR, KCF, MediaPipe và YOLO
+  camera.py          Orbbec và cầu RGB-D
+  lidar.py           Driver LiDAR và odometry
+  mapping_2d.py      SLAM Toolbox, lưu và nạp phiên quét
+  mapping_3d.py      RTAB-Map
+  navigation.py      AMCL, Nav2 và cầu chuyển dữ liệu
+  llm.py             Hỏi đáp theo dữ liệu cảm biến
+x3-slam-test.yaml    Bản đồ thử
+x3-slam-test.png
+```
+
+Đưa các tệp trên vào repo. Thư mục `work/` được tạo riêng trên từng máy để chứa môi trường cài đặt, mô hình AI, nhật ký và bản đồ thực tế. Chọn từng tệp mã khi thêm vào Git.
+
+```bash
+git add -- README.md rosmaster_x3.py x3-slam-test.yaml x3-slam-test.png \
+  ':(glob)lyo_robot/**/*.py'
+git status --short
+```

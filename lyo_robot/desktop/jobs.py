@@ -1,0 +1,117 @@
+"""Start and stop desktop ROS groups and collect their logs."""
+
+import os
+import signal
+import subprocess
+import sys
+from time import monotonic
+
+from ..ros_runtime import LAUNCHER_PATH, signal_process_group
+from ..topics import RGB_PREVIEW, STABLE_SCAN
+from . import DESKTOP_NAME
+
+def desktop_environment(args):
+    work = args.work_dir.expanduser().resolve()
+    setup = work / "x3-env.sh"
+    if setup.is_file() and not args.loaded:
+        code = 'source "$1" >&2 && shift && exec "$@"'
+        os.execv("/bin/bash", ["bash", "-c", code, DESKTOP_NAME, str(setup), sys.executable,
+                               str(LAUNCHER_PATH), *sys.argv[1:], "--loaded"])
+    return work
+
+
+class DesktopJobs:
+    def __init__(self, work, state, domain):
+        self.work = work
+        self.state = state
+        self.domain = domain
+        self.nav_domain = 85 if domain != 85 else 86
+        self.script = LAUNCHER_PATH
+        self.jobs = {}
+        self.errors = {}
+        self.log_dir = state / "jobs"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+    def command(self, key, mode, *options, python=sys.executable, domain=None):
+        domain = self.domain if domain is None else domain
+        return [str(python), str(self.script), "--udp-only", "--domain", str(domain), "--state-dir",
+                str(self.state / key), mode, *map(str, options)]
+
+    def specs(self, group, map_path):
+        work = self.work
+        if group == "mapping":
+            return {
+                "scan": self.command("scan", "scan-stable"),
+                "odometry": self.command("odometry", "odometry", "--scan-topic", STABLE_SCAN),
+                "slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN),
+                "rgbd-local": self.command("rgbd-local", "rgbd-local"),
+                "rtabmap": self.command("rtabmap", "rtabmap", "--orb", "--raw-rgbd", "--database",
+                                        self.state / "maps/lyo-3d.db"),
+            }
+        if group == "vision":
+            mp = work / "x3-vision/advanced-venv/bin/python"
+            models = work / "x3-vision/models"
+            options = {"hands": "hand_landmarker", "face": "face_landmarker", "pose": "pose_landmarker_lite"}
+            result = {mode: self.command(mode, mode, "--fps", "5", python=mp)
+                      for mode in ("line", "color", "qr")}
+            result["kcf"] = self.command("kcf", "kcf", "--fps", "12", "--image-topic", RGB_PREVIEW, python=mp)
+            result.update({
+                mode: self.command(mode, mode, "--fps", "10" if mode == "hands" else "6",
+                                   "--image-topic", RGB_PREVIEW, "--model", models / (name + ".task"), python=mp)
+                for mode, name in options.items()
+            })
+            result["yolo"] = self.command("yolo", "yolo", "--fps", "3", "--threads", "2", "--model",
+                                          work / "x3-ai/yolo11n.pt", python=work / "x3-ai/venv/bin/python")
+            return result
+        if group == "navigation":
+            domain = self.nav_domain
+            return {
+                "nav-relay": self.command("nav-relay", "nav-relay", str(domain)),
+                "nav2": self.command("nav2", "nav2", map_path, "--initial-pose", "0", "0", "0", domain=domain),
+                "gamepad": self.command("gamepad", "gamepad", "--no-device", domain=domain),
+            }
+        return {"llm": self.command("llm", "llm-serve", "--binary",
+                                    work / "x3-llm/runtime/build/bin/llama-server", "--weights",
+                                    work / "x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf")}
+
+    def start(self, group, map_path):
+        self.errors.pop(group, None)
+        for key, command in self.specs(group, map_path).items():
+            if not self.start_job(key, group, command):
+                break
+
+    def start_job(self, key, group, command):
+        if key in self.jobs:
+            return True
+        log = self.log_dir / f"{key}.log"
+        try:
+            with log.open("w") as output:
+                process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+        except OSError as exc:
+            self.errors[group] = f"{key} · {exc}"
+            return False
+        self.jobs[key] = (group, process, None)
+        return True
+
+    def stop(self, group=None):
+        for key, (name, _, _) in tuple(self.jobs.items()):
+            if group is None or name == group:
+                self.stop_job(key)
+
+    def stop_job(self, key):
+        if key in self.jobs:
+            name, process, deadline = self.jobs[key]
+            if deadline is None:
+                signal_process_group(process, signal.SIGINT)
+                self.jobs[key] = (name, process, monotonic() + 12)
+
+    def poll(self):
+        for key, (group, process, deadline) in tuple(self.jobs.items()):
+            status = process.poll()
+            if status is not None:
+                del self.jobs[key]
+                if deadline is None:
+                    self.errors[group] = f"{key} · mã lỗi {status}"
+            elif deadline is not None and monotonic() > deadline:
+                signal_process_group(process, signal.SIGKILL)

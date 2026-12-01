@@ -1,0 +1,118 @@
+"""RTAB-Map launch configuration and the compatibility guard for old maps."""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+from .ros_runtime import ros
+from .topics import CAMERA_INFO, DEPTH, LOCAL_DEPTH, LOCAL_INFO, LOCAL_RGB, RGB
+
+# RTAB-Map 0.23.14 can choose an archived, negative-weight node for a loop
+# closure. Its original addLink inserts the edge and then aborts. Reject only
+# the edges that would fail that assertion, before either endpoint is changed.
+RTABMAP_LINK_GUARD = r"""
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <rtabmap/core/Memory.h>
+#include <rtabmap/core/Signature.h>
+
+bool rtabmap::Memory::addLink(const Link &link, bool addInDatabase)
+{
+    using AddLink = bool (*)(Memory *, const Link &, bool);
+    static const auto original = reinterpret_cast<AddLink>(
+        dlsym(RTLD_NEXT, "_ZN7rtabmap6Memory7addLinkERKNS_4LinkEb"));
+    if (!original) {
+        std::fputs("Lyo: the RTAB-Map link function could not be found.\n", stderr);
+        std::abort();
+    }
+
+    if (isIncremental() && link.from() != link.to() &&
+        link.type() >= Link::kGlobalClosure && link.type() <= Link::kUserClosure &&
+        (link.type() != Link::kLocalSpaceClosure || link.userDataCompressed().empty())) {
+        const auto *source = getSignature(link.from());
+        const auto *target = getSignature(link.to());
+        if (source && target && !target->hasLink(link.from()) &&
+            (source->getWeight() < 0 || target->getWeight() < 0)) {
+            std::fprintf(stderr, "Lyo: skipped invalid RTAB-Map link %d (%d) -> %d (%d), type %d.\n",
+                         link.from(), source->getWeight(), link.to(), target->getWeight(), link.type());
+            return false;
+        }
+    }
+    return original(this, link, addInDatabase);
+}
+"""
+
+
+def rtabmap_guard_prefix(state):
+    from xml.etree.ElementTree import parse
+    from ament_index_python.search_paths import get_search_paths
+
+    manifests = (Path(root) / "share/rtabmap/package.xml" for root in get_search_paths())
+    manifest = next((path for path in manifests if path.is_file()), None)
+    if manifest is None or parse(manifest).getroot().findtext("version") != "0.23.14":
+        return None
+    prefix = manifest.parents[2]
+    include = prefix / "include/rtabmap-0.23"
+    library_name = "librtabmap_core.so.0.23.14"
+    library = next((prefix / "lib").glob(f"*/{library_name}"), prefix / "lib" / library_name)
+    identity = library.stat()
+    kind = sha256(f"{library}:{identity.st_size}:{identity.st_mtime_ns}\n{RTABMAP_LINK_GUARD}".encode())
+    guard = state / f"rtabmap-link-guard-{kind.hexdigest()[:16]}.so"
+    if not guard.is_file():
+        pcl = sorted(Path("/usr/include").glob("pcl-*/pcl/pcl_config.h"))
+        if not pcl or not (include / "rtabmap/core/Memory.h").is_file():
+            raise ValueError("Thiếu tệp phát triển của RTAB-Map hoặc PCL.")
+        opencv = subprocess.run(["pkg-config", "--cflags", "opencv4"], capture_output=True, text=True, timeout=5)
+        if opencv.returncode:
+            raise ValueError(opencv.stderr.strip())
+        with tempfile.TemporaryDirectory(dir=state) as temporary:
+            source = Path(temporary) / "guard.cpp"
+            built = Path(temporary) / "guard.so"
+            source.write_text(RTABMAP_LINK_GUARD)
+            build = subprocess.run(
+                ["c++", "-std=c++17", "-O2", "-shared", "-fPIC", "-Wl,-z,defs,-z,relro,-z,now",
+                 f"-I{include}", f"-I{pcl[-1].parents[1]}", "-I/usr/include/eigen3",
+                 *shlex.split(opencv.stdout), str(source), f"-Wl,-rpath-link,{prefix / 'lib'}",
+                 str(library), "-lopencv_core", "-ldl", "-o", str(built)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if build.returncode:
+                raise ValueError(build.stderr.strip())
+            os.replace(built, guard)
+
+    # The upstream launch uses the same prefix for the mapper and odometry.
+    command = ('guard=$1; shift; if [ "${1##*/}" = rtabmap ]; then '
+               'exec 9<"$guard"; export LD_PRELOAD="/proc/self/fd/9${LD_PRELOAD:+:$LD_PRELOAD}"; '
+               'fi; exec "$@"')
+    return shlex.join(("sh", "-c", command, "lyo-rtabmap", str(guard)))
+
+
+def rtabmap(args):
+    database = args.database.expanduser().resolve()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    rgb, depth, info = (LOCAL_RGB, LOCAL_DEPTH, LOCAL_INFO) if args.raw_rgbd else (RGB, DEPTH, CAMERA_INFO)
+    command = ros(
+        "launch", "rtabmap_launch", "rtabmap.launch.py", "namespace:=x3_rgbd",
+        "frame_id:=camera_link", "map_frame_id:=x3_rgbd_map", "vo_frame_id:=x3_rgbd_odom",
+        f"rgb_topic:={rgb}", f"depth_topic:={depth}", f"camera_info_topic:={info}",
+        f"compressed:={'false' if args.raw_rgbd else 'true'}",
+        "approx_sync:=false" if args.orb else "approx_sync:=true",
+        "approx_sync_max_interval:=0.045",
+        "qos:=1", "rtabmap_viz:=false", "rviz:=false", f"database_path:={database}",
+    )
+    if args.orb:
+        # The Astra bridge stamps RGB, depth and camera info identically.
+        # Keep binary descriptors and share features between odometry and mapping.
+        command.extend((
+            "odom_always_process_most_recent_frame:=false",
+            "topic_queue_size:=4", "sync_queue_size:=6",
+            "args:=--Vis/FeatureType 2 --Kp/DetectorStrategy 2 "
+            "--Vis/CorNNType 3 --Kp/NNStrategy 2 --ORB/ScaleFactor 1.25 --ORB/NLevels 6 "
+            "--Vis/MaxFeatures 600 --Kp/MaxFeatures 600 --Mem/UseOdomFeatures true "
+            "--RGBD/LinearUpdate 0.08 --RGBD/AngularUpdate 0.12"
+        ))
+    return command

@@ -3,6 +3,7 @@
 import math
 
 from ..topics import LANDMARK_MODES
+from .theme import MAP_PALETTE
 
 def orientation_yaw(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
@@ -24,15 +25,35 @@ def grid_to_world(info, x, y):
     return origin.x + c * dx - s * dy, origin.y + s * dx + c * dy
 
 
+def map_scale_bar(resolution, zoom, pixel_budget=112):
+    """Return a readable ground distance and its length on the current map."""
+    if not (math.isfinite(resolution) and math.isfinite(zoom) and resolution > 0 and zoom > 0):
+        return None
+    meters_per_pixel = resolution / zoom
+    available = meters_per_pixel * pixel_budget
+    if not math.isfinite(available) or available <= 0:
+        return None
+    unit = 10 ** math.floor(math.log10(available))
+    if unit > available:
+        unit /= 10
+    if unit == 0:
+        return None
+    for step in (5, 2, 1):
+        distance = unit * step
+        if distance <= available:
+            return distance, distance / meters_per_pixel
+    return None
+
+
 def map_pixels(message):
     import numpy as np
 
     data = np.asarray(message.data, dtype=np.int16).reshape(message.info.height, message.info.width)[::-1]
-    free = np.array((222, 233, 230), dtype=float)
-    occupied = np.array((25, 34, 44), dtype=float)
+    free = np.array(MAP_PALETTE["free"], dtype=float)
+    occupied = np.array(MAP_PALETTE["occupied"], dtype=float)
     opacity = np.clip(data, 0, 100)[..., None] / 100
     pixels = free * (1 - opacity) + occupied * opacity
-    pixels[data < 0] = (53, 75, 91)
+    pixels[data < 0] = MAP_PALETTE["unknown"]
     return pixels.astype(np.uint8).tobytes()
 
 

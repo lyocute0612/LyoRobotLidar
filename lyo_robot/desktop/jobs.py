@@ -85,10 +85,15 @@ class DesktopJobs:
                                     work / "x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf")}
 
     def start(self, group, map_path):
+        return self.start_commands(group, self.specs(group, map_path))
+
+    def start_commands(self, group, commands):
         self.errors.pop(group, None)
-        for key, command in self.specs(group, map_path).items():
+        for key, command in commands.items():
             if not self.start_job(key, group, command):
-                break
+                self.stop(group)
+                return False
+        return True
 
     def owned(self, group):
         return any(name == group for name, _, _ in self.jobs.values())
@@ -120,11 +125,17 @@ class DesktopJobs:
                 self.jobs[key] = (name, process, monotonic() + 12)
 
     def poll(self):
+        failed = {}
         for key, (group, process, deadline) in tuple(self.jobs.items()):
             status = process.poll()
             if status is not None:
                 del self.jobs[key]
                 if deadline is None:
-                    self.errors[group] = f"{key} · mã lỗi {status}"
+                    signal_process_group(process, signal.SIGINT)
+                    detail = f"mã thoát {status}" if status else "đã thoát ngoài dự kiến"
+                    failed.setdefault(group, f"{key} · {detail}. Xem Nhật ký.")
             elif deadline is not None and monotonic() > deadline:
                 signal_process_group(process, signal.SIGKILL)
+        for group, message in failed.items():
+            self.errors[group] = message
+            self.stop(group)

@@ -16,8 +16,9 @@ from ..ros_runtime import stamp_ns
 from ..topics import DEPTH, RGB, RGB_PREVIEW, STABLE_SCAN
 from ..vision.color_line import sample_hsv
 from . import MAP_VIEWS
-from .geometry import grid_to_world, map_pixels, orientation_yaw, preview_paths, project_cloud, sample_cloud, world_to_grid
-from .toolkit import Gdk, GdkPixbuf, GLib
+from .geometry import (grid_to_world, map_pixels, map_scale_bar, orientation_yaw, preview_paths,
+                       project_cloud, sample_cloud, world_to_grid)
+from .toolkit import Gdk, GdkPixbuf, GLib, Pango, PangoCairo
 
 class PreviewMixin:
     """Draw and interact with the shared preview area."""
@@ -33,7 +34,7 @@ class PreviewMixin:
             if self.new_map_phase == "waiting":
                 self.new_map_phase = None
                 if self.slam_resume:
-                    self.notice.set_text("Đang quét tiếp bản đồ đã chọn. Đã sao lưu phiên trước.")
+                    self.notice.set_text("Đang quét tiếp bản đồ đã chọn.")
                 else:
                     self.notice.set_text(f"Đang quét bản đồ mới. Đã lưu bản đồ cũ vào {self.archived_map.parent.name}.")
                 self.slam_resume = None
@@ -47,12 +48,15 @@ class PreviewMixin:
         previous = self.grids.get(key)
         if previous and previous[0].info == message.info and previous[0].data == message.data:
             return
-        pixels = GLib.Bytes.new(map_pixels(message))
-        image = GdkPixbuf.Pixbuf.new_from_bytes(pixels, GdkPixbuf.Colorspace.RGB,
-                                               False, 8, width, height, width * 3)
-        self.grids[key] = (message, image)
+        self.grids[key] = (message, self.grid_image(message))
         if self.mode == key:
             self.preview.queue_draw()
+
+    @staticmethod
+    def grid_image(grid):
+        width, height = grid.info.width, grid.info.height
+        pixels = GLib.Bytes.new(map_pixels(grid))
+        return GdkPixbuf.Pixbuf.new_from_bytes(pixels, GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3)
 
     def receive_scan(self, message):
         self.scan = (message, monotonic())
@@ -69,9 +73,11 @@ class PreviewMixin:
             self.cloud = (count, points - (low + high) / 2, colors, max(float(np.linalg.norm(high - low)), .4))
             self.preview.queue_draw()
 
-    def change_view(self, combo):
+    def change_view(self, mode):
+        if not mode or mode == self.mode:
+            return
         self.release_joy()
-        self.mode = combo.get_active_id() or "camera"
+        self.mode = mode
         self.line_calibrating = False
         self.line_sample = None
         self.drag = self.image_zone = self.map_zone = self.map_drag = None
@@ -80,14 +86,12 @@ class PreviewMixin:
                 or self.pose_tool == "resume" and self.mode != "archive"):
             self.pose_tool = None
             self.resume_selection = None
-        self.viewer.set_visible_child_name("drive" if self.mode == "drive" else "visual")
+            self.notice.set_text("")
         camera_view = self.mode not in (*MAP_VIEWS, "drive")
-        self.reset_view.set_visible(self.mode != "drive")
-        self.zoom_in.set_visible(camera_view)
-        self.zoom_out.set_visible(camera_view)
-        self.amcl_place.set_visible(self.mode == "plan")
-        self.line_tools.set_visible(self.mode == "line")
-        self.map3d_tools.set_visible(self.mode == "map3d")
+        if self.mode != "camera":
+            self.camera_status.set_text("")
+        self.preview_rate.set_text("")
+        self.update_view_layout()
         self.watch_camera_pairs(self.mode == "camera")
         self.calibrate_line.set_label("Chọn màu vạch")
         if camera_view and not self.camera_feeds:
@@ -189,7 +193,7 @@ class PreviewMixin:
 
     def draw_preview(self, widget, context):
         width, height = widget.get_allocated_width(), widget.get_allocated_height()
-        context.set_source_rgb(0.07, 0.10, 0.14)
+        context.set_source_rgb(0.06, 0.106, 0.157)
         context.paint()
         if self.mode in MAP_VIEWS:
             if self.mode == "map3d":
@@ -225,20 +229,42 @@ class PreviewMixin:
             context.stroke()
 
     @staticmethod
-    def draw_placeholder(context, width, height, text):
-        context.set_source_rgb(0.78, 0.81, 0.85)
-        context.select_font_face("Sans")
-        context.set_font_size(15)
-        extents = context.text_extents(text)
-        context.move_to((width - extents.width) / 2, height / 2)
-        context.show_text(text)
+    def draw_placeholder(context, width, height, text, light=False):
+        context.set_source_rgb(*((0.29, 0.40, 0.38) if light else (0.82, 0.88, 0.94)))
+        layout = PangoCairo.create_layout(context)
+        layout.set_font_description(Pango.FontDescription.from_string("Ubuntu 11"))
+        layout.set_text(text, -1)
+        layout.set_width(max(1, width - 48) * Pango.SCALE)
+        layout.set_alignment(Pango.Alignment.CENTER)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        _, text_height = layout.get_pixel_size()
+        context.move_to(24, (height - text_height) / 2)
+        PangoCairo.show_layout(context, layout)
 
     def draw_grid(self, context, width, height):
+        context.set_source_rgb(0.91, 0.94, 0.92)
+        context.paint()
+        context.set_source_rgb(0.85, 0.90, 0.87)
+        context.set_line_width(1)
+        for x in range(16, width, 32):
+            context.move_to(x + 0.5, 0)
+            context.line_to(x + 0.5, height)
+        for y in range(16, height, 32):
+            context.move_to(0, y + 0.5)
+            context.line_to(width, y + 0.5)
+        context.stroke()
         item = self.grids.get(self.mode)
         if item is None:
             self.map_zone = None
-            name = "bản đồ đã lưu" if self.mode in ("plan", "archive") else "bản đồ từ SLAM"
-            self.draw_placeholder(context, width, height, f"Đang chờ {name}")
+            if self.mode == "archive":
+                hint = "Bấm Mở tệp bản đồ để xem bản đồ đã lưu."
+            elif self.mode == "plan":
+                hint = "Chạy Nav2 để nạp bản đồ tính đường."
+            elif self.runtime.owned("mapping2d"):
+                hint = "Đang chờ dữ liệu bản đồ 2D…"
+            else:
+                hint = "Bấm Bắt đầu quét để xem bản đồ 2D."
+            self.draw_placeholder(context, width, height, hint, light=True)
             return
         message, image = item
         info = message.info
@@ -258,10 +284,45 @@ class PreviewMixin:
         elif self.mode == "plan":
             self.draw_plan(context, message, scale)
         context.restore()
+        context.set_source_rgb(0.44, 0.56, 0.52)
+        context.set_line_width(1)
+        context.rectangle(origin_x, origin_y, info.width * scale, info.height * scale)
+        context.stroke()
         if self.pose_drag:
             x1, y1, x2, y2, _ = self.pose_drag
             self.draw_pose_arrow(context, x1, y1, math.atan2(y2 - y1, x2 - x1),
                                  max(12, math.hypot(x2 - x1, y2 - y1)), 2.5)
+        self.draw_map_scale(context, width, height, info.resolution, scale)
+
+    @staticmethod
+    def draw_map_scale(context, width, height, resolution, scale):
+        measure = map_scale_bar(resolution, scale, min(112, width - 60))
+        if measure is None:
+            return
+        meters, pixels = measure
+        value, unit = (meters, "m") if meters >= 1 else (100 * meters, "cm")
+        label = f"{value:g}".replace(".", ",") + f" {unit}"
+        context.save()
+        context.select_font_face("Ubuntu Mono")
+        context.set_font_size(13)
+        label_width = context.text_extents(label).width
+        left, baseline = 24, height - 26
+        context.rectangle(left - 10, baseline - 24, max(pixels, label_width) + 20, 40)
+        context.set_source_rgb(1, 1, 1)
+        context.fill_preserve()
+        context.set_source_rgb(0.59, 0.68, 0.64)
+        context.set_line_width(1)
+        context.stroke()
+        context.set_source_rgb(0.09, 0.20, 0.20)
+        context.move_to(left, baseline - 10)
+        context.show_text(label)
+        context.set_line_width(2)
+        context.move_to(left, baseline - 3)
+        context.line_to(left, baseline + 4)
+        context.line_to(left + pixels, baseline + 4)
+        context.line_to(left + pixels, baseline - 3)
+        context.stroke()
+        context.restore()
 
     @staticmethod
     def draw_pose_arrow(context, x, y, heading, length, thickness):
@@ -463,13 +524,16 @@ class PreviewMixin:
             amount = 1 if event.direction == Gdk.ScrollDirection.UP else -1
         else:
             return False
-        if self.mode not in MAP_VIEWS:
-            self.zoom_camera(1.17 ** amount)
-            return True
-        current = self.map_zoom[self.mode]
-        self.map_zoom[self.mode] = max(.3, min(9.0, current * 1.17 ** amount))
-        self.preview.queue_draw()
+        self.zoom_view(1.17 ** amount)
         return True
+
+    def zoom_view(self, factor):
+        if self.mode not in MAP_VIEWS:
+            self.zoom_camera(factor)
+            return
+        current = self.map_zoom[self.mode]
+        self.map_zoom[self.mode] = max(.3, min(9.0, current * factor))
+        self.preview.queue_draw()
 
     def zoom_camera(self, factor):
         self.camera_zoom = min(4.0, max(1.0, self.camera_zoom * factor))

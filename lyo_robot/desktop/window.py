@@ -8,6 +8,7 @@ from urllib.request import ProxyHandler, build_opener
 
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from lifecycle_msgs.srv import GetState
 from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import ComputePathToPose
 from rclpy.action import ActionClient
@@ -19,13 +20,14 @@ from rtabmap_msgs.srv import PublishMap
 from sensor_msgs.msg import CompressedImage, Joy, LaserScan
 from std_msgs.msg import Float32MultiArray, Int32MultiArray, String
 from std_srvs.srv import Empty
-from tf2_msgs.msg import TFMessage
 
 from ..camera import FrameRate
+from ..mapping_2d import latest_scan_checkpoint
 from ..ros_runtime import LAUNCHER_PATH
 from ..topics import CAMERA_RATES, JOY, JOY_VELOCITY, RGB, VISION, YOLO_DETECTIONS
 from . import AI_VIEWS, DESKTOP_GROUPS, DESKTOP_ID, DESKTOP_NAME, DESKTOP_VIEWS, MAP_VIEWS
 from .jobs import DesktopJobs
+from .layout import GROUP_CONTROLS, LayoutMixin, set_class
 from .maps import MapFilesMixin
 from .navigation import NavigationMixin
 from .preview import PreviewMixin
@@ -33,15 +35,17 @@ from .toolkit import Gdk, GLib, Gtk
 from .vision import VisionMixin
 
 
-class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, Gtk.ApplicationWindow):
+class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, Gtk.ApplicationWindow):
     def __init__(self, application, work, state, domain):
         super().__init__(application=application, title=DESKTOP_NAME)
-        self.set_default_size(1080, 720)
+        self.set_default_size(1160, 760)
         self.state = state
         self.runtime = DesktopJobs(work, state, domain)
         self.prepare_vision()
         self.map_path = LAUNCHER_PATH.with_name("x3-slam-test.yaml")
         self.archive_dir = state / "maps" / "luu-tru"
+        self.checkpoint_dir = state / "maps" / "tu-dong"
+        self.checkpoint_map = latest_scan_checkpoint(self.checkpoint_dir)
         self.archived_map = None
         self.opened_map = None
         self.resume_selection = None
@@ -84,10 +88,11 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         self.fast_frame_time = -100000.0
         self.camera_feeds = []
         self.preview_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.mode = "camera"
+        self.mode = None
         self.closing = False
         self.started_at = monotonic()
         self.http_up = False
+        self.ask_pending = False
         self.probing = False
         self.last_refresh = 0
         self.last_probe = 0
@@ -97,6 +102,10 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         self.node = rclpy.create_node("lyo_desktop", context=self.source_context)
         self.nav_node = rclpy.create_node("lyo_desktop_nav", context=self.nav_context)
         self.planner = ActionClient(self.nav_node, ComputePathToPose, "/compute_path_to_pose")
+        self.planner_lifecycle = self.nav_node.create_client(GetState, "/planner_server/get_state")
+        self.planner_probe = None
+        self.planner_probe_at = self.planner_active_until = 0.0
+        self.nav_start_deadline = None
         self.initial_pose = self.nav_node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 1)
         self.amcl_update = self.nav_node.create_client(Empty, "/request_nomotion_update")
         self.virtual_joy = self.nav_node.create_publisher(Joy, JOY, 2)
@@ -127,151 +136,16 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         self.nav_node.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self.receive_amcl_pose,
                                           self.map_qos)
         self.nav_node.create_subscription(Twist, JOY_VELOCITY, self.receive_joy, 3)
-        self.nav_node.create_subscription(TFMessage, "/tf", self.nav_tf, qos_profile_sensor_data)
         for key in AI_VIEWS:
             topic = YOLO_DETECTIONS if key == "yolo" else f"{VISION}/{key}"
             self.node.create_subscription(String, topic, lambda msg, k=key: self.observation(k, msg),
                                           qos_profile_sensor_data)
         self.build()
-        self.change_view(self.views)
+        self.change_view("camera")
         self.tick_source = GLib.timeout_add(18, self.tick)
         self.connect("delete-event", self.close_requested)
         self.connect("destroy", self.release_ros)
         self.connect("focus-out-event", lambda *_: self.release_joy())
-
-    def button(self, title, action, style=None):
-        button = Gtk.Button(label=title)
-        button.connect("clicked", action)
-        if style:
-            button.get_style_context().add_class(style)
-        return button
-
-    def build(self):
-        header = Gtk.HeaderBar(title=DESKTOP_NAME, show_close_button=True)
-        header.pack_end(self.button("Nhật ký", self.open_logs))
-        self.set_titlebar(header)
-        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20, margin=20)
-        self.add(body)
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, width_request=330)
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True, vexpand=True)
-        body.pack_start(left, False, False, 0)
-        body.pack_start(right, True, True, 0)
-        self.sensors = Gtk.Label(xalign=0, wrap=True)
-        left.pack_start(self.sensors, False, False, 0)
-        row = Gtk.Box(spacing=8)
-        self.start_current = self.button("Chạy chế độ đang xem", self.start_view, "suggested-action")
-        row.pack_start(self.start_current, True, True, 0)
-        self.stop_all = self.button("Dừng tất cả", lambda _: self.stop_groups())
-        row.pack_start(self.stop_all, True, True, 0)
-        left.pack_start(row, False, False, 0)
-        for group, title in DESKTOP_GROUPS.items():
-            frame = Gtk.Frame()
-            contents = Gtk.Box(spacing=6, margin=9)
-            labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
-            labels.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
-            status = Gtk.Label(label="Đã dừng", xalign=0, wrap=True)
-            status.get_style_context().add_class("dim-label")
-            labels.pack_start(status, False, False, 0)
-            control = self.button("Chạy", lambda _, g=group: self.toggle(g))
-            contents.pack_start(labels, True, True, 0)
-            contents.pack_end(control, False, False, 0)
-            frame.add(contents)
-            left.pack_start(frame, False, False, 0)
-            self.rows[group] = (status, control)
-        maps = Gtk.Box(spacing=8)
-        self.save = self.button("Lưu bản đồ 2D", self.save_map)
-        maps.pack_start(self.save, True, True, 0)
-        maps.pack_start(self.button("Chọn bản đồ Nav2", self.select_map), True, True, 0)
-        left.pack_start(maps, False, False, 0)
-        scans = Gtk.Box(spacing=8)
-        self.new_scan = self.button("Quét bản đồ mới", self.new_map, "suggested-action")
-        self.new_scan.set_tooltip_text("Tự lưu bản đồ 2D hiện tại trước khi bắt đầu quét lại.")
-        scans.pack_start(self.new_scan, True, True, 0)
-        scans.pack_start(self.button("Mở bản đồ đã lưu", self.open_saved_map), True, True, 0)
-        left.pack_start(scans, False, False, 0)
-        self.resume_scan = self.button("Quét tiếp bản đồ đã lưu", self.choose_resume_map)
-        left.pack_start(self.resume_scan, False, False, 0)
-        self.map_name = Gtk.Label(label=self.map_path.name, xalign=0, ellipsize=3)
-        self.map_name.get_style_context().add_class("dim-label")
-        left.pack_start(self.map_name, False, False, 0)
-        self.notice = Gtk.Label(xalign=0, wrap=True, selectable=True)
-        left.pack_start(self.notice, False, False, 0)
-        self.views = Gtk.ComboBoxText()
-        for key, title in DESKTOP_VIEWS.items():
-            self.views.append(key, title)
-        self.views.set_active_id("camera")
-        self.views.connect("changed", self.change_view)
-        shortcuts = Gtk.Box(spacing=6)
-        for mode, title in (("camera", "Camera"), ("map2d", "Bản đồ 2D"), ("map3d", "Bản đồ 3D"),
-                            ("plan", "Tính đường"), ("drive", "Điều khiển thử")):
-            control = self.button(title, lambda _, key=mode: self.views.set_active_id(key))
-            shortcuts.pack_start(control, True, True, 0)
-        right.pack_start(shortcuts, False, False, 0)
-        view_bar = Gtk.Box(spacing=10)
-        self.preview_rate = Gtk.Label()
-        self.preview_rate.get_style_context().add_class("dim-label")
-        view_bar.pack_start(self.views, True, True, 0)
-        view_bar.pack_end(self.preview_rate, False, False, 0)
-        self.reset_view = self.button("Căn lại", self.reset_map_view)
-        self.reset_view.set_no_show_all(True)
-        view_bar.pack_end(self.reset_view, False, False, 0)
-        self.zoom_in = self.button("+", lambda _: self.zoom_camera(1.25))
-        self.zoom_out = self.button("−", lambda _: self.zoom_camera(0.8))
-        for button, name in ((self.zoom_in, "Phóng to camera"), (self.zoom_out, "Thu nhỏ camera")):
-            button.set_no_show_all(True)
-            button.set_tooltip_text(name)
-            button.get_accessible().set_name(name)
-            view_bar.pack_end(button, False, False, 0)
-        self.amcl_place = self.button("Đặt vị trí AMCL", self.select_amcl_pose)
-        self.amcl_place.set_no_show_all(True)
-        view_bar.pack_end(self.amcl_place, False, False, 0)
-        right.pack_start(view_bar, False, False, 0)
-        self.camera_status = Gtk.Label(xalign=0, wrap=True)
-        self.camera_status.set_no_show_all(True)
-        right.pack_start(self.camera_status, False, False, 0)
-        self.line_tools = Gtk.Box(spacing=8)
-        self.line_tools.set_no_show_all(True)
-        self.calibrate_line = self.button("Chọn màu vạch", self.toggle_line_calibration)
-        self.reset_line = self.button("Dùng màu mặc định", lambda _: self.save_line_profile(None))
-        for button in (self.calibrate_line, self.reset_line):
-            button.show()
-            self.line_tools.pack_start(button, False, False, 0)
-        right.pack_start(self.line_tools, False, False, 0)
-        self.map3d_tools = Gtk.Box(spacing=8)
-        self.map3d_tools.set_no_show_all(True)
-        self.open_3d = self.button("Định vị trên bản đồ 3D đã lưu", self.choose_saved_3d)
-        self.live_3d = self.button("Quay về quét 3D", self.use_live_3d)
-        for button in (self.open_3d, self.live_3d):
-            button.show()
-            self.map3d_tools.pack_start(button, False, False, 0)
-        right.pack_start(self.map3d_tools, False, False, 0)
-        self.preview = Gtk.DrawingArea(height_request=270, vexpand=True)
-        self.preview.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
-                                | Gdk.EventMask.BUTTON1_MOTION_MASK | Gdk.EventMask.SCROLL_MASK
-                                | Gdk.EventMask.SMOOTH_SCROLL_MASK)
-        self.preview.connect("draw", self.draw_preview)
-        self.preview.connect("button-press-event", self.drag_start)
-        self.preview.connect("motion-notify-event", self.drag_move)
-        self.preview.connect("button-release-event", self.drag_stop)
-        self.preview.connect("scroll-event", self.zoom_map)
-        self.viewer = Gtk.Stack(vexpand=True)
-        self.viewer.add_named(self.preview, "visual")
-        self.viewer.add_named(self.drive_controls(), "drive")
-        right.pack_start(self.viewer, True, True, 0)
-        self.result = Gtk.Label(xalign=0, wrap=True, selectable=True)
-        right.pack_start(self.result, False, False, 0)
-        ask_row = Gtk.Box(spacing=8)
-        self.question = Gtk.Entry(placeholder_text="Hỏi Lyo về LiDAR, camera hoặc bản đồ…", hexpand=True)
-        self.question.connect("activate", self.ask)
-        self.ask_button = self.button("Hỏi Lyo", self.ask)
-        ask_row.pack_start(self.question, True, True, 0)
-        ask_row.pack_end(self.ask_button, False, False, 0)
-        right.pack_start(ask_row, False, False, 0)
-        scroll = Gtk.ScrolledWindow(min_content_height=102)
-        self.answer = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
-                                   left_margin=10, right_margin=10, top_margin=8)
-        scroll.add(self.answer)
-        right.pack_start(scroll, False, True, 0)
 
     def mark(self, key):
         self.last[key] = monotonic()
@@ -305,20 +179,23 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
 
     def start_inputs(self, normal):
         topics = {"scan": "x3_scan_stable", "odometry": "CLaserOdometry2DNode"}
-        for key, cmd in self.runtime.specs("lidar", self.map_path).items():
-            if topics[key] not in normal and key not in self.runtime.jobs:
-                if not self.runtime.start_job(key, "lidar", cmd):
-                    return False
-        return True
+        if any(group == "lidar" and deadline is not None for group, _, deadline in self.runtime.jobs.values()):
+            return False
+        commands = {key: cmd for key, cmd in self.runtime.specs("lidar", self.map_path).items()
+                    if topics[key] not in normal and key not in self.runtime.jobs}
+        return self.runtime.start_commands("lidar", commands)
 
-    def start_group(self, group):
+    def retry_inputs(self, _):
+        self.start_inputs(set(self.node.get_node_names()))
+
+    def start_group(self, group, *, continuation=None):
         if self.runtime.owned(group) or self.closing:
             return
         if group == "vision":
             self.vision_enabled = True
             self.runtime.errors.pop("vision", None)
             if self.mode not in AI_VIEWS:
-                self.views.set_active_id("line")
+                self.change_view(self.vision_modes.get_active_id())
             self.select_vision()
             return
         normal = set(self.node.get_node_names())
@@ -328,11 +205,19 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         if group == "navigation" and not self.map_path.is_file():
             self.notice.set_text("Chọn một bản đồ 2D cho Nav2.")
             return
+        if group == "mapping2d" and continuation is not None:
+            self.slam_resume = continuation
         if group in ("mapping2d", "navigation"):
-            self.runtime.errors.pop("lidar", None)
             if not self.start_inputs(normal):
-                self.notice.set_text("Không khởi động được LiDAR hoặc odometry. Xem Nhật ký.")
+                self.runtime.errors[group] = self.runtime.errors.get("lidar", "Đang dừng LiDAR. Hãy thử lại.")
                 return
+        if group == "mapping2d":
+            if continuation is None and group in self.runtime.errors:
+                continuation = self.slam_resume
+            self.launch_scan(continuation)
+            return
+        if group == "navigation":
+            self.clear_planner_state()
         if group == "mapping3d":
             self.odometry_info = None
             self.map3d_node_id = None
@@ -340,18 +225,9 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
             self.last.pop("localized_3d", None)
             self.last.pop("map3d_update", None)
             self.next_map_request = 0.0
-        self.runtime.start(group, self.map_path)
-
-    def viewed_group(self):
-        if self.mode in AI_VIEWS:
-            return "vision"
-        return {"map2d": "mapping2d", "map3d": "mapping3d",
-                "plan": "navigation", "drive": "navigation"}.get(self.mode)
-
-    def start_view(self, _):
-        group = self.viewed_group()
-        if group:
-            self.start_group(group)
+        started = self.runtime.start(group, self.map_path)
+        if group == "navigation" and started:
+            self.nav_start_deadline = monotonic() + 30
 
     def toggle(self, group):
         if any(value[0] == group for value in self.runtime.jobs.values()):
@@ -362,6 +238,16 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
     def stop_groups(self, group=None):
         if self.new_map_phase and group in (None, "mapping2d"):
             return
+        if group in (None, "navigation"):
+            self.release_joy()
+        if group in (None, "mapping2d") and self.checkpoint_before_stop(lambda: self.stop_running_groups(group)):
+            return
+        self.stop_running_groups(group)
+
+    def stop_running_groups(self, group):
+        if group in (None, "navigation"):
+            self.nav_start_deadline = None
+            self.clear_planner_state()
         if group in (None, "vision"):
             self.vision_enabled = False
             self.select_vision()
@@ -374,10 +260,10 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
     def result_text(self):
         mode = self.mode
         if self.pose_tool:
-            return "Kéo từ vị trí của xe theo hướng đầu xe."
+            return ""
         if mode == "map2d":
             if "map2d" not in self.grids:
-                return "Chạy Quét bản đồ 2D để bắt đầu."
+                return ""
             return "Điểm cam là LiDAR · cuộn để phóng và kéo để dịch bản đồ"
         if mode == "map3d":
             current = self.runtime.saved_3d_map
@@ -389,7 +275,7 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
             return "\n".join(result)
         if mode == "archive":
             return (f"{self.opened_map.parent.name} / {self.opened_map.name} · cuộn để phóng"
-                    if self.opened_map else "Bấm Mở bản đồ đã lưu để chọn bản đồ.")
+                    if self.opened_map else "")
         if mode == "plan":
             return self.plan_status or "Bấm vào ô trống để chọn điểm đầu, sau đó chọn điểm đích."
         if mode == "drive":
@@ -436,37 +322,40 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
 
     def refresh(self):
         normal = set(self.node.get_node_names())
-        lidar = "Có dữ liệu" if self.fresh("lidar") else "Đang chờ Pi"
-        camera = "Có ảnh" if self.fresh("camera") else "Đang chờ Pi"
-        self.sensors.set_text(f"LiDAR  {lidar}     ·     Orbbec  {camera}")
+        self.update_sensor_status(self.lidar_status, "LiDAR", self.fresh("lidar"))
+        self.update_sensor_status(self.orbbec_status, "Orbbec", self.fresh("camera"))
         ready = {
             "mapping2d": self.fresh("odom") and self.fresh("map", 30),
             "mapping3d": self.fresh("rgbd_info"),
             "vision": self.mode in AI_VIEWS and self.fresh(self.mode),
-            "navigation": self.fresh("navigation"),
+            "navigation": self.planner_ready(),
             "llm": self.http_up,
         }
         discovering = monotonic() - self.started_at < 2
-        group = self.viewed_group()
-        self.start_current.set_sensitive(bool(group) and not discovering and not self.closing
-                                         and not self.runtime.owned(group)
-                                         and not self.external(group, normal))
-        self.stop_all.set_sensitive(not self.new_map_phase)
+        self.stop_all.set_sensitive(not self.new_map_phase and not self.closing
+                                    and bool(self.runtime.jobs or self.vision_target))
+        shared_inputs = self.runtime.owned("mapping2d") or self.runtime.owned("navigation")
+        self.retry_lidar.set_visible(shared_inputs and "lidar" in self.runtime.errors)
+        self.retry_lidar.set_sensitive(not self.runtime.owned("lidar"))
         for group, (status, button) in self.rows.items():
             group_jobs = [item for item in self.runtime.jobs.values() if item[0] == group]
             owned = bool(group_jobs)
             outside = not owned and self.external(group, normal)
             stopping = any(item[2] is not None for item in group_jobs)
-            if group in self.runtime.errors:
+            if stopping:
+                label = "Đang dừng…"
+                if group in self.runtime.errors:
+                    label += f" {self.runtime.errors[group]}"
+            elif group in self.runtime.errors:
                 label = self.runtime.errors[group]
             elif owned and group in ("mapping2d", "navigation") and "lidar" in self.runtime.errors:
                 label = self.runtime.errors["lidar"]
-            elif stopping:
-                label = "Đang dừng…"
             elif owned or outside:
                 label = "Đang nhận dữ liệu" if ready[group] else "Đang chờ dữ liệu…"
                 if group == "mapping3d":
                     label = self.map3d_status()
+                elif group == "navigation":
+                    label = "Sẵn sàng tính đường" if ready[group] else "Đang chờ bộ lập đường Nav2…"
                 elif group == "vision" and self.vision_target:
                     label = f"{DESKTOP_VIEWS[self.vision_target]} · {label}"
                 if outside:
@@ -474,15 +363,30 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
             else:
                 label = "Đã dừng"
             status.set_text(label)
-            button.set_label("Dừng" if owned else "Chạy")
+            problem = group in self.runtime.errors or (owned and group in ("mapping2d", "navigation")
+                                                        and "lidar" in self.runtime.errors)
+            set_class(status, "problem", problem)
+            start, stop = GROUP_CONTROLS[group]
+            if group == "mapping2d" and "map" in self.last:
+                stop = "Dừng và lưu"
+            caption = stop if owned else ("Thử lại" if group in self.runtime.errors else start)
+            button.set_label("Đang dừng…" if stopping else caption)
             changing_map = group == "mapping2d" and self.new_map_phase
+            if changing_map == "checkpoint":
+                button.set_label("Đang lưu…")
             button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map))
-        self.save.set_sensitive(self.fresh("map", 30) and not self.new_map_phase)
+        for page, groups in (("map", ("mapping2d", "mapping3d", "lidar")),
+                             ("vision", ("vision",)), ("navigation", ("navigation", "lidar"))):
+            self.page_errors[page].set_visible(any(group in self.runtime.errors for group in groups))
+        self.save.set_sensitive(self.fresh("map", 30) and not self.new_map_phase and not self.closing)
         slam_job = self.runtime.jobs.get("slam")
         can_scan = bool(slam_job and slam_job[2] is None and self.fresh("map", 30)
                         and not self.new_map_phase and not self.closing)
         self.new_scan.set_sensitive(can_scan)
-        self.resume_scan.set_sensitive(can_scan)
+        can_resume = can_scan or (not slam_job and not self.new_map_phase and not self.closing
+                                  and not self.external("mapping2d", normal))
+        self.resume_scan.set_sensitive(can_resume)
+        self.resume_recent.set_sensitive(bool(self.checkpoint_map) and not self.new_map_phase and not self.closing)
         can_change_3d = not (discovering or self.closing or self.runtime.owned("mapping3d")
                              or self.external("mapping3d", normal))
         self.open_3d.set_sensitive(can_change_3d)
@@ -499,7 +403,8 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         if camera_view and rate:
             preview_status.append(f"{rate:.0f} hình/giây")
         self.preview_rate.set_text(" · ".join(preview_status))
-        self.camera_status.set_visible(self.mode == "camera")
+        self.update_visible_commands()
+        self.ask_button.set_sensitive(self.http_up and not self.ask_pending and not self.closing)
         if self.mode == "camera":
             on_pi = "Pi 5: đang chờ số liệu"
             if self.fresh("pi_rates"):
@@ -509,7 +414,8 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
                                         f"hiển thị {rate:.1f} · nhận RGB-D {self.pairs_in.rate(now):.1f} hình/giây")
         if not self.closing:
             self.advance_vision()
-            if self.runtime.owned("mapping2d") or self.runtime.owned("navigation"):
+            self.refresh_planner_state()
+            if shared_inputs:
                 if "lidar" not in self.runtime.errors:
                     self.start_inputs(normal)
             else:
@@ -530,6 +436,12 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
             self.plan_pending = False
             self.plan_status = "Hết thời gian tính đường. Hãy thử lại."
         self.runtime.poll()
+        if self.nav_start_deadline is not None:
+            if self.planner_ready() or not self.runtime.owned("navigation"):
+                self.nav_start_deadline = None
+            elif now >= self.nav_start_deadline:
+                self.runtime.errors.setdefault("navigation", "Nav2 chưa sẵn sàng sau 30 giây. Xem Nhật ký.")
+                self.stop_running_groups("navigation")
         self.advance_new_map(now)
         if (self.mode == "map3d" and self.cloud is None and now >= self.next_map_request
                 and self.publish_3d.service_is_ready()):
@@ -547,17 +459,19 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
 
     def ask(self, _):
         text = self.question.get_text().strip()
-        if not text or not self.ask_button.get_sensitive():
+        if not text or self.ask_pending or self.closing:
             return
         if not self.http_up:
-            self.answer.get_buffer().set_text("Khởi động nhóm Hỏi đáp trên máy và chờ mô hình sẵn sàng.")
+            self.answer.get_buffer().set_text("Bấm Bật Hỏi Lyo và chờ mô hình sẵn sàng.")
             return
+        self.ask_pending = True
         self.ask_button.set_sensitive(False)
         self.answer.get_buffer().set_text("Lyo đang đọc dữ liệu và trả lời…")
 
         def done(ok, response):
             self.answer.get_buffer().set_text(response)
-            self.ask_button.set_sensitive(True)
+            self.ask_pending = False
+            self.ask_button.set_sensitive(self.http_up)
 
         self.background(self.runtime.command("ask", "llm", "--", text), 70, done)
 
@@ -573,16 +487,22 @@ class ControlWindow(PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, G
         Thread(target=task, daemon=True).start()
 
     def close_requested(self, *_):
-        if self.new_map_phase:
-            self.notice.set_text("Đang chuyển phiên quét. Hãy chờ một lát rồi đóng Lyo.")
+        if self.closing:
             return True
+        if self.new_map_phase:
+            self.notice.set_text("Đang tự lưu phiên quét 2D…" if self.new_map_phase == "checkpoint"
+                                 else "Đang xử lý phiên quét. Hãy chờ một lát rồi đóng Lyo.")
+            return True
+        self.release_joy()
+        if not self.checkpoint_before_stop(self.finish_close):
+            self.finish_close()
+        return True
+
+    def finish_close(self):
         self.closing = True
         self.release_joy()
         self.runtime.stop()
-        if self.runtime.jobs:
-            self.notice.set_text("Đang dừng các chức năng và ghi dữ liệu…")
-            return True
-        return False
+        self.notice.set_text("Đang dừng các chức năng…")
 
     def release_ros(self, *_):
         self.closing = True

@@ -117,6 +117,18 @@ def saved_graph_base(path):
     return None
 
 
+def latest_scan_checkpoint(directory):
+    candidates = []
+    for path in directory.glob("ban-do-*/map.yaml"):
+        present = (path, path.with_suffix(".png"))
+        try:
+            if all(file.is_file() and file.stat().st_size for file in present) and saved_graph_base(path):
+                candidates.append((path.parent.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    return max(candidates)[1] if candidates else None
+
+
 def slam(args, state):
     config = read_package_yaml("slam_toolbox", "config/mapper_params_online_async.yaml")
     config["slam_toolbox"]["ros__parameters"].update(

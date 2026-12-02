@@ -5,6 +5,8 @@ from time import monotonic
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from lifecycle_msgs.msg import State
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import ComputePathToPose
 from sensor_msgs.msg import Joy
 from std_srvs.srv import Empty
@@ -19,9 +21,6 @@ class NavigationMixin:
     def drive_controls(self):
         panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=20,
                         valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-        title = Gtk.Label(label="Bảng điều khiển thử")
-        title.get_style_context().add_class("title")
-        panel.pack_start(title, False, False, 0)
         grid = Gtk.Grid(row_spacing=8, column_spacing=8, halign=Gtk.Align.CENTER)
         for label, col, row, axes in (
             ("Tiến", 1, 0, (0, 0.5, 0)), ("Lùi", 1, 2, (0, -0.5, 0)),
@@ -29,6 +28,7 @@ class NavigationMixin:
             ("Xoay trái", 0, 0, (0, 0, 0.4)), ("Xoay phải", 2, 0, (0, 0, -0.4)),
         ):
             button = Gtk.Button(label=label, width_request=100, height_request=52)
+            button.get_style_context().add_class("lyo-action")
             button.connect("pressed", lambda _, value=axes: self.press_joy(value))
             button.connect("released", lambda _: self.release_joy())
             grid.attach(button, col, row, 1, 1)
@@ -65,9 +65,40 @@ class NavigationMixin:
         if self.mode == "plan":
             self.preview.queue_draw()
 
-    def nav_tf(self, message):
-        if any(t.header.frame_id == "map" and t.child_frame_id == "odom" for t in message.transforms):
-            self.mark("navigation")
+    def clear_planner_state(self):
+        if self.planner_probe is not None:
+            self.planner_lifecycle.remove_pending_request(self.planner_probe)
+            self.planner_probe = None
+        self.planner_active_until = 0.0
+
+    def refresh_planner_state(self):
+        if (not self.planner.server_is_ready() or not self.planner_lifecycle.service_is_ready()
+                or any(group == "navigation" and deadline is not None
+                       for group, _, deadline in self.runtime.jobs.values())):
+            self.clear_planner_state()
+            return
+        now = monotonic()
+        if self.planner_probe is not None:
+            if now - self.planner_probe_at < 2:
+                return
+            self.clear_planner_state()
+        self.planner_probe_at = now
+        self.planner_probe = self.planner_lifecycle.call_async(GetState.Request())
+
+        def received(future):
+            if future is not self.planner_probe:
+                return
+            self.planner_probe = None
+            try:
+                state = future.result().current_state.id
+            except (AttributeError, RuntimeError):
+                state = State.PRIMARY_STATE_UNKNOWN
+            self.planner_active_until = monotonic() + 2 if state == State.PRIMARY_STATE_ACTIVE else 0.0
+
+        self.planner_probe.add_done_callback(received)
+
+    def planner_ready(self):
+        return monotonic() < self.planner_active_until and self.planner.server_is_ready()
 
     def select_amcl_pose(self, _):
         if "plan" not in self.grids or not self.initial_pose.get_subscription_count():
@@ -120,6 +151,9 @@ class NavigationMixin:
         point = self.map_point(x, y)
         if point is None:
             return
+        if not self.planner_ready():
+            self.plan_status = "Đang chờ bộ lập đường Nav2 hoạt động. Hãy thử lại khi nhóm báo sẵn sàng."
+            return
         message, _ = self.grids["plan"]
         if len(self.plan_points) == 2:
             self.plan_points.clear()
@@ -131,8 +165,8 @@ class NavigationMixin:
         self.preview.queue_draw()
 
     def compute_plan(self, frame):
-        if not self.planner.server_is_ready():
-            self.plan_status = "Nav2 chưa sẵn sàng. Khởi động nhóm AMCL và Nav2."
+        if not self.planner_ready():
+            self.plan_status = "Đang chờ bộ lập đường Nav2 hoạt động."
             return
         request = ComputePathToPose.Goal()
         request.use_start = True

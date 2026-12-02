@@ -2,11 +2,12 @@
 
 import math
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 from nav_msgs.msg import OccupancyGrid
 
-from ..mapping_2d import saved_graph_base
+from ..mapping_2d import latest_scan_checkpoint, saved_graph_base
 from .toolkit import GdkPixbuf, GLib, Gtk
 
 class MapFilesMixin:
@@ -36,6 +37,7 @@ class MapFilesMixin:
         if path:
             self.map_path = path
             self.map_name.set_text(path.name)
+            self.map_name.set_tooltip_text(str(path))
             self.notice.set_text("Khởi động lại nhóm AMCL và Nav2 để nạp bản đồ đã chọn.")
 
     def open_saved_map(self, _):
@@ -80,18 +82,27 @@ class MapFilesMixin:
         grid.data = np.where(likelihood < free, 0, np.where(likelihood > occupied, 100, -1))[::-1].ravel().tolist()
         self.pose_tool = self.pose_drag = self.resume_selection = None
         self.notice.set_text("")
-        self.grids["archive"] = grid, image
+        self.grids["archive"] = grid, self.grid_image(grid)
         self.opened_map = path
         self.map_zoom["archive"] = 1.0
         self.map_pan["archive"] = (0., 0.)
-        self.views.set_active_id("archive")
+        self.change_view("archive")
         self.preview.queue_draw()
         return True
 
     def choose_resume_map(self, _):
         path = self.choose_saved_map("Quét tiếp bản đồ đã lưu")
-        if path is None:
-            return
+        if path is not None:
+            self.prepare_resume_map(path)
+
+    def open_recent_scan(self, _):
+        self.checkpoint_map = latest_scan_checkpoint(self.checkpoint_dir)
+        if self.checkpoint_map:
+            self.prepare_resume_map(self.checkpoint_map)
+        else:
+            self.notice.set_text("Chưa tìm thấy phiên quét tự lưu.")
+
+    def prepare_resume_map(self, path):
         graph = saved_graph_base(path)
         if graph is None:
             self.notice.set_text("Hãy chọn bản đồ đã lưu kèm dữ liệu SLAM để quét tiếp.")
@@ -106,6 +117,9 @@ class MapFilesMixin:
 
     def begin_map_change(self, continuation):
         slam_job = self.runtime.jobs.get("slam")
+        if continuation and not slam_job and not self.new_map_phase:
+            self.start_group("mapping2d", continuation=continuation)
+            return
         if self.new_map_phase or not slam_job or slam_job[2] is not None or not self.fresh("map", 30):
             self.notice.set_text("Khởi động Quét bản đồ 2D và chờ bản đồ sẵn sàng.")
             return
@@ -129,28 +143,66 @@ class MapFilesMixin:
 
         self.background(self.runtime.command("map-archive", "archive-map", self.archive_dir), 35, archived)
 
+    def checkpoint_before_stop(self, proceed):
+        slam_job = self.runtime.jobs.get("slam")
+        if not slam_job or slam_job[2] is not None or "map" not in self.last:
+            return False
+        self.new_map_phase = "checkpoint"
+        self.notice.set_text("Đang tự lưu phiên quét 2D…")
+        self.refresh()
+
+        def saved(ok, text):
+            path = Path(text) if ok else None
+            if path and path.is_file():
+                self.checkpoint_map = path
+                self.notice.set_text("Đã tự lưu phiên quét 2D gần nhất.")
+                stop = True
+            else:
+                detail = text or "Không tạo được bản sao lưu."
+                self.notice.set_text(f"Chưa lưu được phiên 2D. {detail}")
+                dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                                            text="Chưa lưu được phiên quét 2D")
+                dialog.format_secondary_text(detail)
+                dialog.add_button("Giữ phiên quét", Gtk.ResponseType.CANCEL)
+                dialog.add_button("Dừng không lưu", Gtk.ResponseType.ACCEPT)
+                dialog.set_default_response(Gtk.ResponseType.CANCEL)
+                stop = dialog.run() == Gtk.ResponseType.ACCEPT
+                dialog.destroy()
+            self.new_map_phase = None
+            if stop:
+                proceed()
+            else:
+                self.refresh()
+
+        self.background(self.runtime.command("map-checkpoint", "archive-map", self.checkpoint_dir), 35, saved)
+        return True
+
+    def launch_scan(self, continuation=None, *, changing=False):
+        command = self.runtime.specs("mapping2d", self.map_path)["slam"]
+        self.slam_resume = continuation
+        if continuation:
+            graph, pose = continuation
+            command.extend(("--posegraph", str(graph), "--start-pose", *map(str, pose)))
+        self.runtime.errors.pop("mapping2d", None)
+        if not self.runtime.start_job("slam", "mapping2d", command):
+            self.new_map_phase = None
+            self.notice.set_text("SLAM 2D chưa khởi động được. Xem Nhật ký hoặc bấm Thử lại.")
+            return
+        self.grids.pop("map2d", None)
+        self.last.pop("map", None)
+        self.new_map_after = self.node.get_clock().now().nanoseconds
+        if changing or continuation:
+            self.new_map_phase = "waiting"
+            self.new_map_deadline = monotonic() + 30
+            self.change_view("map2d")
+            self.reset_map_view(None)
+
     def advance_new_map(self, now):
         if self.new_map_phase == "stopping" and "slam" not in self.runtime.jobs:
-            command = self.runtime.specs("mapping2d", self.map_path)["slam"]
-            if self.slam_resume:
-                graph, pose = self.slam_resume
-                command.extend(("--posegraph", str(graph), "--start-pose", *map(str, pose)))
-            if not self.runtime.start_job("slam", "mapping2d", command):
-                self.new_map_phase = None
-                self.slam_resume = None
-                self.notice.set_text("Đã lưu bản đồ cũ. SLAM 2D chưa khởi động được, xem Nhật ký.")
-                return
-            self.grids.pop("map2d", None)
-            self.last.pop("map", None)
-            self.new_map_after = self.node.get_clock().now().nanoseconds
-            self.new_map_phase = "waiting"
-            self.new_map_deadline = now + 30
-            self.views.set_active_id("map2d")
-            self.reset_map_view(None)
+            self.launch_scan(self.slam_resume, changing=True)
         elif self.new_map_phase == "waiting" and ("slam" not in self.runtime.jobs or now > self.new_map_deadline):
             self.new_map_phase = None
-            self.slam_resume = None
-            self.notice.set_text("Đã lưu bản đồ cũ. Chưa nhận bản đồ mới từ SLAM 2D.")
+            self.notice.set_text("Chưa nhận bản đồ mới từ SLAM 2D. Xem Nhật ký.")
 
     def save_map(self, _):
         if self.new_map_phase:

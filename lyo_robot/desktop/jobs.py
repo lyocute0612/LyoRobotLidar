@@ -98,14 +98,19 @@ class DesktopJobs:
     def owned(self, group):
         return any(name == group for name, _, _ in self.jobs.values())
 
+    def stopping(self, group):
+        return any(name == group and deadline is not None for name, _, deadline in self.jobs.values())
+
     def start_job(self, key, group, command):
         if key in self.jobs:
             return True
         log = self.log_dir / f"{key}.log"
         try:
             with log.open("w") as output:
+                # ROS launch must use noninteractive shutdown for a managed SLAM job.
+                stdin = subprocess.DEVNULL if key == "slam" else None
                 process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                           start_new_session=True)
+                                           stdin=stdin, start_new_session=True)
         except OSError as exc:
             self.errors[group] = f"{key} · {exc}"
             return False
@@ -121,7 +126,12 @@ class DesktopJobs:
         if key in self.jobs:
             name, process, deadline = self.jobs[key]
             if deadline is None:
-                signal_process_group(process, signal.SIGINT)
+                if key == "slam":
+                    # ROS launch forwards SIGINT to SLAM. Sending it to the whole
+                    # group too can kill SLAM before it leaves the DDS graph.
+                    process.send_signal(signal.SIGINT)
+                else:
+                    signal_process_group(process, signal.SIGINT)
                 self.jobs[key] = (name, process, monotonic() + 12)
 
     def poll(self):

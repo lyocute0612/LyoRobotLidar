@@ -179,7 +179,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
 
     def start_inputs(self, normal):
         topics = {"scan": "x3_scan_stable", "odometry": "CLaserOdometry2DNode"}
-        if any(group == "lidar" and deadline is not None for group, _, deadline in self.runtime.jobs.values()):
+        if self.runtime.stopping("lidar"):
             return False
         commands = {key: cmd for key, cmd in self.runtime.specs("lidar", self.map_path).items()
                     if topics[key] not in normal and key not in self.runtime.jobs}
@@ -205,15 +205,20 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         if group == "navigation" and not self.map_path.is_file():
             self.notice.set_text("Chọn một bản đồ 2D cho Nav2.")
             return
-        if group == "mapping2d" and continuation is not None:
+        if group == "mapping2d":
+            if continuation is None and group in self.runtime.errors:
+                continuation = self.slam_resume
             self.slam_resume = continuation
+            if self.runtime.stopping("lidar"):
+                self.new_map_phase = "starting"
+                self.new_map_deadline = monotonic() + 14
+                self.notice.set_text("Đang chuẩn bị LiDAR để quét…")
+                return
         if group in ("mapping2d", "navigation"):
             if not self.start_inputs(normal):
                 self.runtime.errors[group] = self.runtime.errors.get("lidar", "Đang dừng LiDAR. Hãy thử lại.")
                 return
         if group == "mapping2d":
-            if continuation is None and group in self.runtime.errors:
-                continuation = self.slam_resume
             self.launch_scan(continuation)
             return
         if group == "navigation":
@@ -374,6 +379,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             changing_map = group == "mapping2d" and self.new_map_phase
             if changing_map == "checkpoint":
                 button.set_label("Đang lưu…")
+            elif changing_map == "starting":
+                button.set_label("Đang chuẩn bị…")
             button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map))
         for page, groups in (("map", ("mapping2d", "mapping3d", "lidar")),
                              ("vision", ("vision",)), ("navigation", ("navigation", "lidar"))):

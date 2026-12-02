@@ -198,7 +198,17 @@ class MapFilesMixin:
             self.reset_map_view(None)
 
     def advance_new_map(self, now):
-        if self.new_map_phase == "stopping" and "slam" not in self.runtime.jobs:
+        if self.new_map_phase == "starting":
+            if not self.runtime.stopping("lidar"):
+                self.new_map_phase = None
+                self.notice.set_text("")
+                self.start_group("mapping2d", continuation=self.slam_resume)
+            elif now > self.new_map_deadline:
+                self.new_map_phase = None
+                message = "LiDAR chưa dừng xong. Xem Nhật ký hoặc bấm Thử lại."
+                self.runtime.errors["mapping2d"] = message
+                self.notice.set_text(message)
+        elif self.new_map_phase == "stopping" and "slam" not in self.runtime.jobs:
             self.launch_scan(self.slam_resume, changing=True)
         elif self.new_map_phase == "waiting" and ("slam" not in self.runtime.jobs or now > self.new_map_deadline):
             self.new_map_phase = None

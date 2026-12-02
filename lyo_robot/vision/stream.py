@@ -118,7 +118,7 @@ def run_vision(args, observe):
         if now < next_frame:
             return
         next_frame = now + 1 / args.fps
-        if args.mode == "color" and args.depth_topic:
+        if getattr(args, "depth_topic", None):
             flush()
             if len(colors) == colors.maxlen:
                 process(colors.popleft()[1])
@@ -151,7 +151,7 @@ def run_vision(args, observe):
                 node.get_logger().warning("Send an empty ROI to clear it or [x, y, width, height] to select it.")
 
         node.create_subscription(Int32MultiArray, f"{topic}/roi", receive_roi, 2)
-    if args.mode == "color" and args.depth_topic:
+    if getattr(args, "depth_topic", None):
         depth_type = CompressedImage if args.depth_topic.endswith("/compressedDepth") else Image
         node.create_subscription(depth_type, args.depth_topic, receive_depth, qos_profile_sensor_data)
         node.create_timer(0.05, flush)

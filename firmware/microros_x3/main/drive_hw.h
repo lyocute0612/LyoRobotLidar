@@ -4,7 +4,8 @@
 
 typedef struct {
     Twist2D pose, velocity;
-    int64_t counts[WHEEL_COUNT];
+    int64_t counts[WHEEL_COUNT], port_counts[WHEEL_COUNT];
+    uint16_t encoder_fault_ports;
 } DriveFeedback;
 
 void drive_hw_start(void);

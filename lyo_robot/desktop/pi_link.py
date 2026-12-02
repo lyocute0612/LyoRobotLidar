@@ -2,11 +2,13 @@
 
 import json
 import os
-import socket
 import subprocess
+from ipaddress import IPv4Address
 from threading import Thread
 from time import monotonic
 
+from ..microros_odometry import NODE_NAME as MICROROS_ODOM_NODE
+from .lidar_mount import MountEditor
 from .toolkit import Gtk, GLib
 
 DEMO_LINKS = {"10.42.51.1": "10.42.51.2", "192.168.77.1": "192.168.77.2"}
@@ -32,10 +34,14 @@ def ipv4_addresses():
 def find_pi(assigned):
     for host in pi_addresses(assigned):
         try:
-            # Check port reachability without a login or an SSH command.
-            with socket.create_connection((host, 22), timeout=.8) as connection:
-                return connection.getpeername()[0]
-        except OSError:
+            resolved = subprocess.run(["getent", "ahostsv4", host], capture_output=True,
+                                      timeout=1.2, check=True, text=True)
+            address = str(IPv4Address(resolved.stdout.split(maxsplit=1)[0]))
+            ping = subprocess.run(["ping", "-n", "-c", "1", "-W", "1", "--", address],
+                                  capture_output=True, timeout=1.3)
+            if ping.returncode == 0:
+                return address
+        except (IndexError, ValueError, OSError, subprocess.SubprocessError):
             continue
     return None
 
@@ -78,6 +84,10 @@ class PiLink:
         content.pack_start(self.rows, False, False, 0)
         self.hint = Gtk.Label(xalign=0, wrap=True, max_width_chars=40)
         content.pack_start(self.hint, False, False, 0)
+        self.mount_editor = MountEditor(parent) if parent.runtime.microros_odom else None
+        if self.mount_editor:
+            content.pack_start(parent.button("Vị trí LiDAR", lambda _: self.mount_editor.open()), False, False, 0)
+            content.pack_start(self.mount_editor.revealer, False, False, 0)
         self.hotspot = parent.button("Bật mạng Lyo-Demo", self.switch_network)
         self.hotspot.set_no_show_all(True)
         content.pack_start(self.hotspot, False, False, 4)
@@ -85,6 +95,10 @@ class PiLink:
         self.hotspot_note.set_no_show_all(True)
         content.pack_start(self.hotspot_note, False, False, 0)
         self.panel.add(content)
+
+    def open_mount_editor(self):
+        self.connect(None)
+        self.mount_editor.open()
 
     def connect(self, _):
         self.result = None
@@ -155,22 +169,30 @@ class PiLink:
 
     def refresh(self):
         lidar = self.parent.fresh("lidar")
-        camera = self.parent.fresh("camera")
+        camera = self.parent.fresh("camera") or self.parent.fresh("camera_preview")
         odometry = self.parent.fresh("odom")
+        sources = self.parent.node.get_publishers_info_by_topic("/odom")
+        configured = "MicroROS" if self.parent.runtime.microros_odom else "RF2O trên Ubuntu"
+        if len(sources) > 1:
+            odom_text = "trùng nguồn · kiểm tra cài đặt"
+        elif sources:
+            source = {MICROROS_ODOM_NODE: "bo MicroROS", "CLaserOdometry2DNode": "RF2O trên Ubuntu"}.get(
+                sources[0].node_name, "nguồn ROS khác")
+            odom_text = f"{source} · {'có dữ liệu' if odometry else 'đang chờ'}"
+        else:
+            odom_text = f"{configured} · đang chờ"
         lidar_text = "có điểm đo" if lidar else (
             "không có điểm đo" if self.parent.fresh("lidar_empty") else "đang chờ")
         self.rows.set_text(f"LiDAR · {lidar_text}\n"
                            f"Orbbec · {'có hình' if camera else 'đang chờ'}\n"
-                           f"Odometry · {'có dữ liệu' if odometry else 'đang chờ'}")
-        if lidar or camera or odometry:
-            self.headline.set_text("Đã nhận dữ liệu từ Pi 5")
-            self.hint.set_text(f"Địa chỉ Pi 5 · {self.result}" if self.result else "ROS đang truyền dữ liệu qua mạng.")
-        elif self.result:
-            self.headline.set_text("Đã thấy Pi 5 trên mạng")
-            self.hint.set_text(f"Địa chỉ {self.result} · đang chờ ROS.")
+                           f"Odometry · {odom_text}")
+        if self.result:
+            self.headline.set_text(f"Pi 5 phản hồi mạng · {self.result}")
+            waiting = not (lidar and camera and odometry) or len(sources) != 1
+            self.hint.set_text("Nếu vừa đổi mạng, bật lại Pi sau khi Ubuntu đã vào mạng đích." if waiting else "")
         elif monotonic() < self.deadline:
             self.headline.set_text("Đang tìm Pi 5…")
-            self.hint.set_text("Đang kiểm tra mạng và dữ liệu cảm biến.")
+            self.hint.set_text("")
         else:
-            self.headline.set_text("Chưa thấy Pi 5")
+            self.headline.set_text("Chưa xác nhận Pi 5 trên mạng")
             self.hint.set_text("Kiểm tra nguồn Pi và mạng Lyo-Demo hoặc dây LAN, rồi bấm lại.")

@@ -8,6 +8,8 @@
 static const unsigned int factory_ports[WHEEL_COUNT] = {0, 1, 2, 3};
 static const unsigned int original_lyo_ports[WHEEL_COUNT] = {2, 0, 3, 1};
 static const int64_t timeout_us = 250000;
+static const double stall_seconds = .35;
+static const double stall_expected_ticks = 4.;
 
 static const unsigned int *wheel_ports(const DriveConfig *config)
 {
@@ -43,7 +45,8 @@ void drive_revoke(DriveCore *drive)
 
 void drive_command(DriveCore *drive, Twist2D velocity, int64_t now_us)
 {
-    if (!isfinite(velocity.x) || !isfinite(velocity.y) || !isfinite(velocity.yaw)) {
+    if (drive->encoder_fault_ports ||
+        !isfinite(velocity.x) || !isfinite(velocity.y) || !isfinite(velocity.yaw)) {
         drive_revoke(drive);
         return;
     }
@@ -92,6 +95,14 @@ Twist2D drive_velocity(const DriveConfig *config, const double port[WHEEL_COUNT]
     };
 }
 
+void drive_encoder_port_counts(const DriveCore *drive, int64_t ports[WHEEL_COUNT])
+{
+    const unsigned int *mapping = wheel_ports(&drive->config);
+    for (size_t wheel = 0; wheel < WHEEL_COUNT; ++wheel) {
+        ports[mapping[wheel]] = drive->config.direction[wheel] * drive->wheel_counts[wheel];
+    }
+}
+
 void drive_step(DriveCore *drive, const int32_t raw[WHEEL_COUNT], double elapsed,
                 int64_t now_us, int duty_limit, int port_pwm[WHEEL_COUNT])
 {
@@ -135,12 +146,27 @@ void drive_step(DriveCore *drive, const int32_t raw[WHEEL_COUNT], double elapsed
             if (drive->reversed[port] >= 8) {
                 drive_revoke(drive);
             }
+            // Allow low speeds enough time to produce measurable encoder pulses.
+            if (targets[port] == 0. || delta[port] != 0) {
+                drive->expected_ticks[port] = drive->still_seconds[port] = 0.;
+            } else {
+                drive->expected_ticks[port] += fabs(targets[port]) * elapsed / drive->config.metres_per_tick;
+                drive->still_seconds[port] += elapsed;
+                if (drive->still_seconds[port] >= stall_seconds &&
+                    drive->expected_ticks[port] >= stall_expected_ticks) {
+                    drive->encoder_fault_ports |= (uint16_t)(1U << port);
+                }
+            }
+        }
+        if (drive->encoder_fault_ports) {
+            drive_revoke(drive);
         }
     }
     for (size_t port = 0; port < WHEEL_COUNT; ++port) {
         if (!drive->armed || targets[port] == 0.) {
             drive->duty[port] = drive->last_error[port] = drive->older_error[port] = 0.;
             drive->reversed[port] = 0;
+            drive->expected_ticks[port] = drive->still_seconds[port] = 0.;
         } else {
             /* Incremental PID, in encoder counts per nominal 10 ms period. */
             const double error = (targets[port] - velocity[port]) * .01 / drive->config.metres_per_tick;

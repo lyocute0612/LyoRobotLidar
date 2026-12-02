@@ -173,31 +173,30 @@ def run_board(args):
             microros_node = rclpy.create_node(BOARD_NODE, enable_rosout=False, start_parameter_services=False)
             microros = MicroRosSimulation(microros_node, board)
             sensors = SimulationSensors(node, board, args.sim_image, microros)
-        assisted = {}
+        navigation_command = None
 
-        def receive_sim_velocity(message, source):
+        def receive_sim_velocity(message):
+            nonlocal navigation_command
             axes = (message.linear.x, message.linear.y, message.angular.z)
             if all(math.isfinite(axis) for axis in axes):
-                assisted[source] = bounded_velocity(axes), monotonic()
+                navigation_command = bounded_velocity(axes), monotonic()
 
         if sensors:
-            for source in ("joy_velocity", "nav_velocity"):
-                node.create_subscription(Twist, drive_topic("sim", source),
-                                         lambda msg, key=source: receive_sim_velocity(msg, key), command_qos())
+            node.create_subscription(Twist, drive_topic("sim", "nav_velocity"), receive_sim_velocity, command_qos())
 
         def receive(message):
             nonlocal pending
             pending = message.data, monotonic()
 
         def update():
-            nonlocal pending
-            counts = None if micro_backend else board.read_encoders()
+            nonlocal pending, navigation_command
+            counts = board.read_encoders()
             now = monotonic()
             was_manual = bool(controller.owner)
             feedback = counts is not None
             if micro_backend:
                 feedback = board.consume_feedback()
-                if controller.ready and not board.check_graph():
+                if controller.ready and (board.encoder_fault_ports or not board.check_graph()):
                     controller.encoder_at = None
             if microros and not microros.available:
                 counts = None
@@ -212,19 +211,20 @@ def run_board(args):
                     controller.accept(decode(text), arrived)
             velocity = controller.velocity
             state = controller.status()
+            if micro_backend:
+                state["encoder_fault_ports"] = board.encoder_fault_ports
             if microros:
                 available = microros.available
                 if not available or was_manual or controller.owner:
-                    assisted.clear()
+                    navigation_command = None
                     microros.command_time = -math.inf
                 else:
                     if now - microros.command_time < COMMAND_TIMEOUT:
                         velocity = microros.command
-                    for source in ("joy_velocity", "nav_velocity"):
-                        candidate, timestamp = assisted.get(source, (STOP, -math.inf))
+                    if navigation_command is not None:
+                        candidate, timestamp = navigation_command
                         if now - timestamp < COMMAND_TIMEOUT:
                             velocity = candidate
-                            break
                 state["moving"] = velocity != STOP
                 state["blocked"] = board.blocked
                 sensors.publish()

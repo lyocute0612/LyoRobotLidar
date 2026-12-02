@@ -14,23 +14,24 @@ def navigation(args, state):
             config[name]["ros__parameters"]["robot_base_frame"] = args.base_frame
         for name in ("local_costmap", "global_costmap"):
             config[name][name]["ros__parameters"]["robot_base_frame"] = args.base_frame
-        if getattr(args, "sim_motion", False):
+        if getattr(args, "sim_motion", False) or getattr(args, "bounded_drive", False):
             from .drive import MAX_LINEAR, MAX_ROTATION
             from .simulation import ROBOT_RADIUS
 
+            linear_limit = .08 if getattr(args, "bounded_drive", False) else MAX_LINEAR
             amcl.update(update_min_a=.10, update_min_d=.06)
             controller = config["controller_server"]["ros__parameters"]
             controller["min_y_velocity_threshold"] = .001
             controller["progress_checker"]["required_movement_radius"] = .12
             controller["general_goal_checker"]["xy_goal_tolerance"] = .17
-            controller["FollowPath"].update(max_vel_x=MAX_LINEAR, min_vel_y=-.08, max_vel_y=.08,
-                                            max_speed_xy=MAX_LINEAR, max_vel_theta=MAX_ROTATION,
+            controller["FollowPath"].update(max_vel_x=linear_limit, min_vel_y=-.08, max_vel_y=.08,
+                                            max_speed_xy=linear_limit, max_vel_theta=MAX_ROTATION,
                                             xy_goal_tolerance=.14, trans_stopped_velocity=.02, vy_samples=9)
             for name in ("local_costmap", "global_costmap"):
                 config[name][name]["ros__parameters"]["robot_radius"] = ROBOT_RADIUS
             config["velocity_smoother"]["ros__parameters"].update(
-                max_velocity=[MAX_LINEAR, .08, MAX_ROTATION],
-                min_velocity=[-MAX_LINEAR, -.08, -MAX_ROTATION],
+                max_velocity=[linear_limit, .08, MAX_ROTATION],
+                min_velocity=[-linear_limit, -.08, -MAX_ROTATION],
                 velocity_timeout=.25,
             )
         if args.initial_pose:
@@ -90,11 +91,8 @@ def navigation_relay(args):
         from geometry_msgs.msg import Twist
 
         from .drive import command_qos, drive_topic
-        from .topics import JOY_VELOCITY
-
-        for origin, key in (("/cmd_vel", "nav_velocity"), (JOY_VELOCITY, "joy_velocity")):
-            publisher = source.create_publisher(Twist, drive_topic("sim", key), command_qos())
-            target.create_subscription(Twist, origin, publisher.publish, qos_profile_sensor_data)
+        publisher = source.create_publisher(Twist, drive_topic("sim", "nav_velocity"), command_qos())
+        target.create_subscription(Twist, "/cmd_vel", publisher.publish, qos_profile_sensor_data)
         motion_executor = SingleThreadedExecutor(context=target_context)
         motion_executor.add_node(target)
     try:

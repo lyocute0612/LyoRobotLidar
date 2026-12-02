@@ -39,6 +39,9 @@ class PreviewMixin:
                     self.notice.set_text(f"Đang quét bản đồ mới. Đã lưu bản đồ cũ vào {self.archived_map.parent.name}.")
                 self.slam_resume = None
         elif key in self.grids and self.grids[key][0].info.map_load_time != message.info.map_load_time:
+            if self.nav_drive_available:
+                self.cancel_sim_navigation()
+                self.nav_position_set_at = None
             self.plan_points.clear()
             self.plan_path.clear()
             self.amcl_pose = self.pose_tool = self.pose_drag = None
@@ -64,6 +67,10 @@ class PreviewMixin:
             self.preview.queue_draw()
 
     def receive_cloud(self, message):
+        if message.header.frame_id == "lyo_orb_map" and not message.width:
+            self.cloud = None
+            self.preview.queue_draw()
+            return
         try:
             count, points, colors = sample_cloud(message)
         except (AssertionError, AttributeError, KeyError, ValueError, TypeError):
@@ -164,6 +171,7 @@ class PreviewMixin:
         self.preview_in.record(monotonic())
         if self.preview_frame(message):
             self.fast_frame_time = monotonic()
+            self.mark("camera_preview")
 
     def preview_fallback(self, message):
         if monotonic() - self.fast_frame_time > 0.7:

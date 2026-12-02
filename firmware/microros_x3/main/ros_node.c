@@ -28,8 +28,8 @@
 static nav_msgs__msg__Odometry odom;
 static sensor_msgs__msg__Imu imu;
 static std_msgs__msg__UInt16 volts;
-static std_msgs__msg__Int64MultiArray ticks;
-static int64_t wheel_data[WHEEL_COUNT];
+static std_msgs__msg__Int64MultiArray ticks, port_ticks;
+static int64_t wheel_data[WHEEL_COUNT], port_data[WHEEL_COUNT];
 
 static void reboot_stopped(void)
 {
@@ -77,7 +77,8 @@ static builtin_interfaces__msg__Time ros_time(void)
                                           .nanosec = n % INT64_C(1000000000)};
 }
 
-static void publish_drive(rcl_publisher_t *odometry, rcl_publisher_t *encoders)
+static void publish_drive(rcl_publisher_t *odometry, rcl_publisher_t *encoders,
+                          rcl_publisher_t *encoder_ports, rcl_publisher_t *encoder_fault)
 {
     const DriveFeedback feedback = drive_hw_feedback();
     odom.header.stamp = ros_time();
@@ -89,10 +90,16 @@ static void publish_drive(rcl_publisher_t *odometry, rcl_publisher_t *encoders)
     odom.twist.twist.linear.y = feedback.velocity.y;
     odom.twist.twist.angular.z = feedback.velocity.yaw;
     memcpy(wheel_data, feedback.counts, sizeof(wheel_data));
+    memcpy(port_data, feedback.port_counts, sizeof(port_data));
+    const std_msgs__msg__UInt16 fault = {.data = feedback.encoder_fault_ports};
     const rcl_ret_t odom_result = rcl_publish(odometry, &odom, NULL);
     const rcl_ret_t encoder_result = rcl_publish(encoders, &ticks, NULL);
+    const rcl_ret_t port_result = rcl_publish(encoder_ports, &port_ticks, NULL);
+    const rcl_ret_t fault_result = rcl_publish(encoder_fault, &fault, NULL);
     (void)odom_result;
     (void)encoder_result;
+    (void)port_result;
+    (void)fault_result;
 }
 
 static void publish_imu(rcl_publisher_t *publisher)
@@ -131,12 +138,16 @@ static void ros_main(bool imu_present)
     }
     rcl_node_t node = rcl_get_zero_initialized_node();
     require_ros(rclc_node_init_default(&node, "YB_Car_Node", "", &support));
-    rcl_publisher_t odometry, encoders, inertial, battery;
+    rcl_publisher_t odometry, encoders, encoder_ports, encoder_fault, inertial, battery;
     require_ros(rclc_publisher_init_default(&odometry, &node,
                       ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry), "odom_raw"));
     require_ros(rmw_uros_set_publisher_session_timeout(rcl_publisher_get_rmw_handle(&odometry), 20));
     require_ros(rclc_publisher_init_best_effort(&encoders, &node,
                       ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int64MultiArray), "wheel_encoders"));
+    require_ros(rclc_publisher_init_best_effort(&encoder_ports, &node,
+                      ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int64MultiArray), "wheel_encoder_ports"));
+    require_ros(rclc_publisher_init_best_effort(&encoder_fault, &node,
+                      ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt16), "encoder_fault_ports"));
     require_ros(rclc_publisher_init_best_effort(&inertial, &node,
                       ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Imu), "imu"));
     require_ros(rclc_publisher_init_best_effort(&battery, &node,
@@ -169,6 +180,8 @@ static void ros_main(bool imu_present)
     }
     ticks.data.data = wheel_data;
     ticks.data.size = ticks.data.capacity = WHEEL_COUNT;
+    port_ticks.data.data = port_data;
+    port_ticks.data.size = port_ticks.data.capacity = WHEEL_COUNT;
     odom.pose.covariance[0] = odom.pose.covariance[7] = odom.pose.covariance[35] = .02;
     odom.twist.covariance[0] = odom.twist.covariance[7] = odom.twist.covariance[35] = .02;
     imu.orientation.w = 1.;
@@ -182,7 +195,7 @@ static void ros_main(bool imu_present)
         }
         const int64_t now = esp_timer_get_time();
         if (now >= next_odom) {
-            publish_drive(&odometry, &encoders);
+            publish_drive(&odometry, &encoders, &encoder_ports, &encoder_fault);
             next_odom = now + 80000;
         }
         if (imu_present && now >= next_imu) {

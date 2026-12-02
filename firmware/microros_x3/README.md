@@ -18,8 +18,11 @@ Trái và phải tính theo mũi xe. Chọn sơ đồ tại **LyoRobotLidar → 
 - Agent trên Pi dùng UART ở **921600 baud**, miền ROS **20**, node `/YB_Car_Node`. Có thể đổi baud và miền trong cấu hình biên dịch.
 - `/cmd_vel` nhận tiến/lùi, trái/phải và xoay. Các giới hạn ban đầu là 0,12 m/s tịnh tiến và 0,35 rad/s xoay.
 - `/odom_raw` dùng frame `odom_frame` và `base_footprint`. `/wheel_encoders` xuất bốn số đếm tích lũy có dấu theo thứ tự **trước trái, sau trái, trước phải, sau phải**. Sau khi khởi động lại, số đếm và pose tính từ mốc mới.
+- `/wheel_encoder_ports` xuất số xung tích lũy theo đúng thứ tự giắc **M1, M2, M3, M4**, giữ dấu đọc từ mỗi cổng. Lyo dùng dữ liệu này trong bảng lái.
+- `/encoder_fault_ports` báo các cổng thiếu xung khi bánh được yêu cầu quay. Bit 0 là M1, bit 1 là M2, bit 2 là M3 và bit 3 là M4.
 - `/imu`, `/battery`, `/beep`, `/servo_s1` và `/servo_s2` theo tên topic của bo gốc. LiDAR S2 tiếp tục nối USB vào Pi và chạy driver riêng. ROS 2 nhận `/scan` từ driver đó. Firmware thử chỉ có đường truyền MicroROS nối tiếp và cấu hình qua ESP-IDF.
 - Vòng điều khiển động cơ chạy độc lập với Agent. Mất lệnh 250 ms, giá trị không hữu hạn hoặc xung vượt giới hạn làm PWM về 0. Sau khi nhả khóa do lỗi, cần có lệnh 0 mới trước khi chạy lại.
+- Nếu một bánh đáng lẽ đã tạo ít nhất bốn xung nhưng số đếm giữ nguyên ít nhất 350 ms, firmware ngắt PWM cả bốn bánh và giữ khóa lái tới lần khởi động bo tiếp theo. Kiểm tra cổng báo lỗi trước khi khởi động lại.
 
 Giá trị ban đầu là **1.320 xung/vòng** theo encoder 11 vạch và hộp số 1:30 của động cơ 520, đường kính bánh **80 mm** và bán kính động học **180 mm**. Xác nhận nhãn động cơ, số xung, kích thước và dấu encoder trên xe trước khi hiệu chuẩn. [Thông số động cơ Yahboom](https://www.yahboom.net/study/MD520/14105/)
 

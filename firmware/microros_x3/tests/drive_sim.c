@@ -49,6 +49,7 @@ static void encoder_order_and_wrap(void)
 {
     DriveCore drive;
     int pwm[WHEEL_COUNT];
+    int64_t ports[WHEEL_COUNT];
     drive_init(&drive, original);
     drive_step(&drive, (int32_t[]){100, 100, 100, 100}, .01, 10000, 100, pwm);
     drive_step(&drive, (int32_t[]){111, 79, 69, 141}, .01, 20000, 100, pwm);
@@ -56,11 +57,15 @@ static void encoder_order_and_wrap(void)
     assert(drive.wheel_counts[REAR_LEFT] == 11);
     assert(drive.wheel_counts[FRONT_RIGHT] == 41);
     assert(drive.wheel_counts[REAR_RIGHT] == 21);
+    drive_encoder_port_counts(&drive, ports);
+    assert(ports[0] == 11 && ports[1] == -21 && ports[2] == -31 && ports[3] == 41);
 
     drive_init(&drive, factory);
     drive_step(&drive, (int32_t[]){INT32_MAX-2, 0, 0, 0}, .01, 10000, 100, pwm);
     drive_step(&drive, (int32_t[]){INT32_MIN+2, 0, 0, 0}, .01, 20000, 100, pwm);
     assert(drive.wheel_counts[FRONT_LEFT] == 5);
+    drive_encoder_port_counts(&drive, ports);
+    assert(ports[0] == 5 && ports[1] == 0 && ports[2] == 0 && ports[3] == 0);
 }
 
 static void simulated_run(DriveConfig config, Twist2D target)
@@ -121,6 +126,67 @@ static void simulated_run(DriveConfig config, Twist2D target)
     assert_idle(pwm);
 }
 
+static void encoder_stall(DriveConfig config, unsigned stalled_port)
+{
+    DriveCore drive;
+    int pwm[WHEEL_COUNT];
+    int32_t raw[WHEEL_COUNT] = {0};
+    double distance[WHEEL_COUNT] = {0}, targets[WHEEL_COUNT];
+    const Twist2D target = {.x = .08};
+    drive_targets(&config, target, targets);
+    drive_init(&drive, config);
+    drive_step(&drive, raw, .01, 0, 100, pwm);
+    drive_command(&drive, (Twist2D){0}, 0);
+    for (unsigned step = 1; step <= 60; ++step) {
+        const int64_t stamp = step * 10000;
+        if (step % 5 == 1) {
+            drive_command(&drive, target, stamp);
+        }
+        for (unsigned port = 0; port < WHEEL_COUNT; ++port) {
+            if (port != stalled_port) {
+                distance[port] += targets[port] * .01;
+                raw[port] = (int32_t)lround(distance[port] / config.metres_per_tick);
+            }
+        }
+        drive_step(&drive, raw, .01, stamp, 100, pwm);
+        if (step < 35) {
+            assert(drive.armed && !drive.encoder_fault_ports);
+        }
+    }
+    assert(drive.encoder_fault_ports == (1U << stalled_port));
+    assert(!drive.armed);
+    assert_idle(pwm);
+    drive_command(&drive, (Twist2D){0}, 610000);
+    drive_command(&drive, target, 620000);
+    drive_step(&drive, raw, .01, 620000, 100, pwm);
+    assert(!drive.armed);
+    assert_idle(pwm);
+}
+
+static void sparse_encoder_pulses(void)
+{
+    DriveCore drive;
+    int pwm[WHEEL_COUNT];
+    int32_t raw[WHEEL_COUNT] = {0};
+    const Twist2D target = {.x = .001};
+    drive_init(&drive, factory);
+    drive_step(&drive, raw, .01, 0, 100, pwm);
+    drive_command(&drive, (Twist2D){0}, 0);
+    for (unsigned step = 1; step <= 180; ++step) {
+        const int64_t stamp = step * 10000;
+        if (step % 5 == 1) {
+            drive_command(&drive, target, stamp);
+        }
+        const int32_t count = (int32_t)(target.x * step * .01 / factory.metres_per_tick);
+        for (unsigned port = 0; port < WHEEL_COUNT; ++port) {
+            raw[port] = count;
+        }
+        drive_step(&drive, raw, .01, stamp, 100, pwm);
+        assert(drive.armed && !drive.encoder_fault_ports);
+    }
+    assert(drive.wheel_counts[0] > 0);
+}
+
 static void fail_closed(void)
 {
     DriveCore drive;
@@ -169,8 +235,12 @@ int main(void)
         simulated_run(config, (Twist2D){0, -.08, 0});
         simulated_run(config, (Twist2D){0, 0, .24});
         simulated_run(config, (Twist2D){0, 0, -.24});
+        for (unsigned port = 0; port < WHEEL_COUNT; ++port) {
+            encoder_stall(config, port);
+        }
     }
+    sparse_encoder_pulses();
     fail_closed();
-    puts("PASS port order, encoder direction, forward/strafe/yaw and stop conditions for both wiring profiles");
+    puts("PASS two wiring profiles, motion, loss of commands and a latched stop on every stalled encoder port");
     return 0;
 }

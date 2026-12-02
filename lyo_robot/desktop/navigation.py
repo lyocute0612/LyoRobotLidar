@@ -4,16 +4,16 @@ import math
 from time import monotonic
 
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
-from nav2_msgs.action import ComputePathToPose, NavigateToPose
+from nav2_msgs.action import ComputePathToPose, FollowWaypoints, NavigateToPose
 from rclpy.action import ActionClient
-from sensor_msgs.msg import Joy
 from std_srvs.srv import Empty
 
 from ..ros_runtime import stamp_ns
 from ..teleop import joy_velocity
+from ..microros import fault_ports
 from ..yahboom import STOP
 from .drive import STATUS_TIMEOUT
 from .geometry import orientation_yaw
@@ -49,10 +49,26 @@ class NavigationMixin:
             self.drive_enable.set_sensitive(False)
             self.drive_enable.connect("toggled", self.toggle_manual_drive)
             panel.pack_start(self.drive_enable, False, False, 0)
-            self.encoder_status = None
-            if self.drive_link.mode != "microros":
-                self.encoder_status = Gtk.Label()
-                panel.pack_start(self.encoder_status, False, False, 0)
+            encoders = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            heading = Gtk.Label(label="Xung encoder tích lũy")
+            heading.get_style_context().add_class("lyo-muted")
+            encoders.pack_start(heading, False, False, 0)
+            ports = Gtk.Grid(column_homogeneous=True, column_spacing=8)
+            self.encoder_values = []
+            for column, name in enumerate(("M1", "M2", "M3", "M4")):
+                port = Gtk.Label(label=name)
+                port.get_style_context().add_class("lyo-muted")
+                value = Gtk.Label(label="—", width_chars=7)
+                value.get_style_context().add_class("lyo-map-value")
+                value.get_accessible().set_name(f"Số xung {name}")
+                ports.attach(port, column, 0, 1, 1)
+                ports.attach(value, column, 1, 1, 1)
+                self.encoder_values.append(value)
+            encoders.pack_start(ports, False, False, 0)
+            self.encoder_status = Gtk.Label(label="Đang chờ dữ liệu encoder")
+            self.encoder_status.get_style_context().add_class("lyo-muted")
+            encoders.pack_start(self.encoder_status, False, False, 0)
+            panel.pack_start(encoders, False, False, 0)
         return panel
 
     def press_joy(self, axes):
@@ -62,7 +78,7 @@ class NavigationMixin:
                 self.joy_axes = axes
                 self.drive_link.send(joy_velocity(axes), now)
             return
-        if not self.virtual_joy.get_subscription_count():
+        if not self.runtime.owned("navigation") and not self.external("navigation", set()):
             self.joy_status.set_text("Khởi động nhóm AMCL và Nav2 thử tại chỗ.")
             return
         self.joy_axes = axes
@@ -70,8 +86,10 @@ class NavigationMixin:
 
     def send_joy(self, axes, enabled):
         self.last_joy = monotonic()
-        self.virtual_joy.publish(Joy(axes=[*map(float, axes), 0., 0., 0.],
-                                     buttons=[0] * 9 + [int(enabled)] + [0] * 5))
+        message = Twist()
+        message.linear.x, message.linear.y, message.angular.z = joy_velocity(axes) if enabled else STOP
+        self.drive_preview_pub.publish(message)
+        self.receive_joy(message)
 
     def release_joy(self):
         if self.joy_axes is not None:
@@ -100,6 +118,7 @@ class NavigationMixin:
             self.stop_all.set_sensitive(True)
 
     def stop_manual_drive(self):
+        self.stop_autonomy()
         if self.drive_link:
             self.joy_axes = None
             self.drive_link.disarm()
@@ -123,8 +142,11 @@ class NavigationMixin:
         if not link:
             return
         self.drive_enable.set_sensitive(bool(link.lease) or link.available(now))
+        encoder_fault = link.status.get("encoder_fault_ports", 0)
         if now - link.status_at >= STATUS_TIMEOUT:
             status = "Đang chờ kết nối với bo."
+        elif type(encoder_fault) is int and 0 < encoder_fault <= 0xF:
+            status = f"Đã khóa lái · encoder {fault_ports(encoder_fault)} không phản hồi."
         elif not link.connected(now):
             status = ("Đang chờ odometry từ MicroROS." if link.mode == "microros"
                       else "Đang chờ dữ liệu encoder.")
@@ -141,12 +163,23 @@ class NavigationMixin:
         else:
             status = "Đã kết nối. Bật lái để bắt đầu."
         self.joy_status.set_text(status)
-        if self.encoder_status is not None:
-            counts = " / ".join(map(str, link.counts)) if now - link.encoder_at < STATUS_TIMEOUT else "đang chờ"
-            self.encoder_status.set_text(f"Encoder M1–M4 · {counts}")
+
+    def refresh_encoder_counts(self, now):
+        link = self.drive_link
+        if not link:
+            return
+        fresh = len(link.counts) == 4 and now - link.encoder_at < STATUS_TIMEOUT
+        values = tuple(map(str, link.counts)) if fresh else ("—",) * 4
+        for widget, value in zip(self.encoder_values, values):
+            if widget.get_text() != value:
+                widget.set_text(value)
+        status = ("" if fresh else "Mất dữ liệu encoder" if link.counts else "Đang chờ dữ liệu encoder")
+        if self.encoder_status.get_text() != status:
+            self.encoder_status.set_text(status)
 
     def prepare_sim_navigation(self):
         self.sim_navigator = ActionClient(self.nav_node, NavigateToPose, "/navigate_to_pose")
+        self.waypoint_navigator = ActionClient(self.nav_node, FollowWaypoints, "/follow_waypoints")
         self.sim_nav_state = self.nav_node.create_client(GetState, "/bt_navigator/get_state")
         self.sim_nav_probe = None
         self.sim_nav_probe_at = 0.0
@@ -155,6 +188,21 @@ class NavigationMixin:
         self.sim_goal_ticket = 0
         self.sim_goal_pending = False
         self.sim_goal_status = ""
+        self.nav_position_set_at = None
+        self.use_waypoints = False
+
+    def toggle_waypoints(self, button):
+        if self.sim_goal_pending or self.sim_goal is not None:
+            button.set_active(self.use_waypoints)
+            return
+        self.use_waypoints = button.get_active()
+        self.plan_generation += 1
+        self.plan_pending = False
+        self.plan_points.clear()
+        self.plan_path.clear()
+        self.plan_status = ("Bấm từng điểm trên bản đồ theo thứ tự." if self.use_waypoints
+                            else "Chọn điểm đầu và điểm đích để tính đường.")
+        self.preview.queue_draw()
 
     def refresh_sim_navigation(self):
         now = monotonic()
@@ -180,50 +228,75 @@ class NavigationMixin:
 
             self.sim_nav_probe.add_done_callback(state_received)
         active = self.sim_goal_pending or self.sim_goal is not None
-        self.sim_go.set_label("Hủy chạy giả lập" if active else "Chạy tới đích giả lập")
-        self.sim_go.set_sensitive(active or (bool(self.plan_points) and not self.plan_pending
-                                              and not self.drive_link.lease and self.sim_navigation_ready()))
+        self.sim_go.set_label("Hủy chạy" if active else (
+            "Chạy tới đích giả lập" if self.runtime.simulation else "Chạy tới đích"))
+        allow_drive = self.runtime.simulation or (self.can_auto_drive(now) and self.nav_position_set_at is not None)
+        self.sim_go.set_sensitive(active or (len(self.plan_points) >= 2 and not self.plan_pending
+                                              and not self.drive_link.lease and self.sim_navigation_ready()
+                                              and allow_drive))
 
     def sim_navigation_ready(self):
+        navigator = self.waypoint_navigator if self.use_waypoints else self.sim_navigator
         return (self.planner_ready() and monotonic() < self.sim_nav_active_until
-                and self.sim_navigator.server_is_ready())
+                and navigator.server_is_ready())
 
     def cancel_sim_navigation(self):
         self.sim_goal_ticket += 1
         if self.sim_goal_pending or self.sim_goal is not None:
-            self.sim_goal_status = "Đã hủy lượt chạy giả lập."
+            self.sim_goal_status = "Đã hủy lượt chạy."
         if self.sim_goal is not None:
             self.sim_goal.cancel_goal_async()
             self.sim_goal = None
         self.sim_goal_pending = False
+        if self.auto_mode == "nav":
+            self.stop_autonomy()
 
     def run_sim_navigation(self, _):
         if self.sim_goal_pending or self.sim_goal is not None:
             self.cancel_sim_navigation()
             return
-        if (self.drive_link.lease or not self.plan_points or "plan" not in self.grids
+        if (self.drive_link.lease or len(self.plan_points) < 2 or "plan" not in self.grids
                 or not self.sim_navigation_ready()):
             return
+        if not self.runtime.simulation:
+            if self.nav_position_set_at is None or not self.fresh("amcl", 1.5):
+                self.notice.set_text("Đặt vị trí AMCL trên bản đồ trước khi chạy xe.")
+                return
+            if not self.begin_autonomy("nav"):
+                self.notice.set_text(self.auto_status)
+                return
         grid, _ = self.grids["plan"]
-        goal = NavigateToPose.Goal()
-        goal.pose.header.frame_id = grid.header.frame_id
-        goal.pose.header.stamp = self.nav_node.get_clock().now().to_msg()
-        goal.pose.pose.position.x, goal.pose.pose.position.y = self.plan_points[-1]
-        goal.pose.pose.orientation.w = 1.0
+        points = self.plan_points if self.use_waypoints else self.plan_points[-1:]
+        poses = []
+        for point in points:
+            pose = PoseStamped()
+            pose.header.frame_id = grid.header.frame_id
+            pose.header.stamp = self.nav_node.get_clock().now().to_msg()
+            pose.pose.position.x, pose.pose.position.y = point
+            pose.pose.orientation.w = 1.0
+            poses.append(pose)
+        if self.use_waypoints:
+            navigator, goal = self.waypoint_navigator, FollowWaypoints.Goal(poses=poses)
+        else:
+            navigator, goal = self.sim_navigator, NavigateToPose.Goal(pose=poses[0])
         self.sim_goal_ticket += 1
         ticket = self.sim_goal_ticket
         self.sim_goal_pending = True
-        self.sim_goal_status = "Đang gửi đích tới Nav2 giả lập…"
+        self.sim_goal_status = "Đang gửi đích tới Nav2…"
 
         def completed(future):
             if ticket != self.sim_goal_ticket:
                 return
             self.sim_goal = None
+            if self.auto_mode == "nav":
+                self.stop_autonomy()
             try:
-                reached = future.result().status == GoalStatus.STATUS_SUCCEEDED
+                answer = future.result()
+                reached = answer.status == GoalStatus.STATUS_SUCCEEDED and not getattr(
+                    answer.result, "missed_waypoints", ())
             except (AttributeError, RuntimeError):
                 reached = False
-            self.sim_goal_status = ("Xe giả lập đã tới đích." if reached
+            self.sim_goal_status = (("Xe giả lập đã tới đích." if self.runtime.simulation else "Xe đã tới đích.") if reached
                                     else "Nav2 kết thúc lượt chạy trước khi tới đích.")
 
         def accepted(future):
@@ -238,15 +311,17 @@ class NavigationMixin:
             self.sim_goal_pending = False
             if handle and handle.accepted:
                 self.sim_goal = handle
-                self.sim_goal_status = "Nav2 đang điều khiển xe giả lập."
+                self.sim_goal_status = "Nav2 đang đi tới đích."
                 handle.get_result_async().add_done_callback(completed)
             else:
-                self.sim_goal_status = "Nav2 chưa chấp nhận đích giả lập."
+                self.stop_autonomy()
+                self.sim_goal_status = "Nav2 chưa chấp nhận đích."
 
-        self.sim_navigator.send_goal_async(goal).add_done_callback(accepted)
+        navigator.send_goal_async(goal).add_done_callback(accepted)
 
     def receive_amcl_pose(self, message):
         self.amcl_pose = message
+        self.mark("amcl")
         if self.mode == "plan":
             self.preview.queue_draw()
 
@@ -319,6 +394,9 @@ class NavigationMixin:
         initial.pose.pose.orientation.w = math.cos(yaw / 2)
         initial.pose.covariance[0] = initial.pose.covariance[7] = .25 ** 2
         initial.pose.covariance[35] = math.radians(15) ** 2
+        self.last.pop("amcl", None)
+        if self.nav_drive_available:
+            self.nav_position_set_at = monotonic()
         self.initial_pose.publish(initial)
         self.notice.set_text("Đã gửi vị trí và hướng ban đầu cho AMCL.")
 
@@ -339,8 +417,16 @@ class NavigationMixin:
         if not self.planner_ready():
             self.plan_status = "Đang chờ bộ lập đường Nav2 hoạt động. Hãy thử lại khi nhóm báo sẵn sàng."
             return
-        if self.runtime.simulation and self.sim_goal is None and not self.sim_goal_pending:
+        if self.nav_drive_available and self.sim_goal is None and not self.sim_goal_pending:
             self.sim_goal_status = ""
+        if self.nav_drive_available and (self.sim_goal is not None or self.sim_goal_pending):
+            return
+        if self.nav_drive_available and self.use_waypoints:
+            if len(self.plan_points) < 12:
+                self.plan_points.append(point)
+            self.plan_status = f"Đã chọn {len(self.plan_points)} điểm. Bấm Chạy tới đích khi sẵn sàng."
+            self.preview.queue_draw()
+            return
         message, _ = self.grids["plan"]
         if len(self.plan_points) == 2:
             self.plan_points.clear()

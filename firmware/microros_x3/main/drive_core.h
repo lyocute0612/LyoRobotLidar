@@ -22,7 +22,9 @@ typedef struct {
     int32_t raw_counts[WHEEL_COUNT];
     int64_t wheel_counts[WHEEL_COUNT];
     double duty[WHEEL_COUNT], last_error[WHEEL_COUNT], older_error[WHEEL_COUNT];
+    double expected_ticks[WHEEL_COUNT], still_seconds[WHEEL_COUNT];
     unsigned int reversed[WHEEL_COUNT];
+    uint16_t encoder_fault_ports;
     Twist2D pose, measured, desired;
     int64_t command_us;
     bool started, armed;
@@ -35,3 +37,4 @@ void drive_step(DriveCore *drive, const int32_t raw[WHEEL_COUNT], double elapsed
                 int64_t now_us, int duty_limit, int port_pwm[WHEEL_COUNT]);
 void drive_targets(const DriveConfig *config, Twist2D body, double port[WHEEL_COUNT]);
 Twist2D drive_velocity(const DriveConfig *config, const double port[WHEEL_COUNT]);
+void drive_encoder_port_counts(const DriveCore *drive, int64_t ports[WHEEL_COUNT]);

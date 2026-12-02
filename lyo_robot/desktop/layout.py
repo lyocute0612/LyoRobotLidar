@@ -288,17 +288,55 @@ class LayoutMixin:
         self.resume_scan = self.button("Quét tiếp từ tệp", self.choose_resume_map)
         command(self.resume_scan, "map2d", "archive")
 
+        self.assist_buttons = {}
+        if self.drive_link:
+            self.patrol_shape = styled(Gtk.ComboBoxText(), "lyo-combo")
+            for shape, name in (("triangle", "Tam giác"), ("square", "Hình vuông"),
+                                ("parallelogram", "Hình bình hành"), ("circle", "Vòng tròn")):
+                self.patrol_shape.append(shape, name)
+            self.patrol_shape.set_active_id("square")
+            self.patrol_size = Gtk.SpinButton.new_with_range(.5, 2., .1)
+            self.patrol_size.set_digits(1)
+            self.patrol_size.set_value(.6)
+            self.patrol_size.get_accessible().set_name("Cạnh hoặc đường kính tuần tra (m)")
+            self.patrol_repeat = Gtk.CheckButton(label="Lặp vòng")
+            for key, label, view in (("explore", "Tự khám phá", "map2d"),
+                                     ("line", "Bám vạch", "line"),
+                                     ("color", "Bám mục tiêu màu", "color"),
+                                     ("kcf", "Bám vật thể đã chọn", "kcf"),
+                                     ("lidar-follow", "Bám mục tiêu LiDAR", "drive"),
+                                     ("lidar-avoid", "Tự tránh vật cản", "drive")):
+                button = self.button(label, lambda _, mode=key: self.select_assist(mode))
+                self.assist_buttons[key] = button, label
+                command(button, view)
+            dimension = Gtk.Box(spacing=8)
+            dimension.pack_start(Gtk.Label(label="Kích thước (m)", xalign=0), True, True, 0)
+            dimension.pack_end(self.patrol_size, False, False, 0)
+            for setting in (self.patrol_shape, dimension, self.patrol_repeat):
+                command(setting, "drive")
+            patrol = self.button("Tuần tra theo hình", lambda _: self.select_assist("patrol"))
+            self.assist_buttons["patrol"] = patrol, "Tuần tra theo hình"
+            command(patrol, "drive")
+        self.lidar_guard = styled(Gtk.Label(xalign=0, wrap=True, max_width_chars=28), "lyo-muted")
+        command(self.lidar_guard, "drive")
+
         command(self.rows["mapping3d"][1], "map3d")
         self.open_3d = self.button("Định vị trên bản đồ đã lưu", self.choose_saved_3d)
         self.live_3d = self.button("Quay về quét 3D", self.use_live_3d)
         command(self.open_3d, "map3d")
         command(self.live_3d, "map3d")
+        self.orb_scan = self.button("Quét ORB-SLAM2", self.toggle_orbslam)
+        command(self.orb_scan, "map3d")
 
         command(self.rows["navigation"][1], "plan", "drive")
-        if self.runtime.simulation:
-            self.sim_go = self.button("Chạy tới đích giả lập", self.run_sim_navigation)
+        if self.nav_drive_available:
+            self.sim_go = self.button("Chạy tới đích giả lập" if self.runtime.simulation else "Chạy tới đích",
+                                      self.run_sim_navigation)
             self.sim_go.set_sensitive(False)
             command(self.sim_go, "plan")
+            self.waypoint_toggle = Gtk.ToggleButton(label="Chọn nhiều điểm")
+            self.waypoint_toggle.connect("toggled", self.toggle_waypoints)
+            command(self.waypoint_toggle, "plan")
         command(self.button("Chọn bản đồ Nav2", self.select_map), "plan")
         self.amcl_place = self.button("Đặt vị trí AMCL", self.select_amcl_pose)
         command(self.amcl_place, "plan")
@@ -308,6 +346,7 @@ class LayoutMixin:
         command(self.map_name, "plan")
 
         command(self.rows["vision"][1], *AI_VIEWS)
+        command(self.button("Tạo mã QR", self.create_qr_image), "qr")
         self.calibrate_line = self.button("Chọn màu vạch", self.toggle_line_calibration)
         self.reset_line = self.button("Dùng màu mặc định", lambda _: self.save_line_profile(None))
         command(self.calibrate_line, "line")

@@ -1,15 +1,17 @@
 """Check MicroROS USB framing, virtual board outputs and wheel speed regulation."""
 
-from math import isinf
+from math import isinf, pi
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from xml.etree import ElementTree as xml
 import unittest
 
-from lyo_robot.microros import VERSION_REQUEST, unpack_version
+from lyo_robot.microros import VERSION_REQUEST, fault_ports, unpack_version
 from lyo_robot.microros_config_sim import ConfigBoard, frame
 from lyo_robot.microros_odometry import normalize_odom
 from lyo_robot.microros_sim import Peripherals
-from lyo_robot.lidar import has_scan_returns, normalize_scan
+from lyo_robot.lidar import has_scan_returns, load_laser_mount, normalize_scan, parse_laser_mount, save_laser_mount
 from lyo_robot.ros_runtime import LiveSensorClock, stamp_ns
 from lyo_robot.sim_model import robot_description
 from lyo_robot.simulation import WheelSpeedControl
@@ -79,6 +81,24 @@ class PeripheralsTests(unittest.TestCase):
 
 
 class SensorTests(unittest.TestCase):
+    def test_laser_mount_profile_round_trip_and_validation(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "laser-mount.json"
+            self.assertIsNone(load_laser_mount(path))
+            mount = parse_laser_mount(("8,5", "-2", "18", "90"))
+            self.assertEqual(mount, (.085, -.02, .18, pi / 2))
+            save_laser_mount(path, mount)
+            self.assertEqual(load_laser_mount(path), mount)
+            for fields in (("nan", "0", "18", "0"), ("0", "0", "18", "181"),
+                           ("0", "", "18", "0"), ("0", "0", "-1", "0")):
+                with self.assertRaises(ValueError):
+                    parse_laser_mount(fields)
+            path.write_text("[true, 0, 0, 0]")
+            self.assertIsNone(load_laser_mount(path))
+
+    def test_encoder_mask_names_physical_motor_ports(self):
+        self.assertEqual(fault_ports(0b1010), "M2, M4")
+
     def test_sensor_clock_recovers_from_pi_boot_skew_using_live_samples(self):
         clock = LiveSensorClock()
         billion = 1_000_000_000

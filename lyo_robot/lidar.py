@@ -1,10 +1,43 @@
 """Launch the YDLIDAR, normalize scans and estimate odometry from LiDAR."""
 
+import json
 import math
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic_ns
 
 from .ros_runtime import LiveSensorClock, ros, spin, write_yaml
 from .topics import STABLE_SCAN
+
+
+def parse_laser_mount(fields):
+    x, y, z, yaw = (float(text.strip().replace(",", ".").replace("−", "-")) for text in fields)
+    if not all(map(math.isfinite, (x, y, z, yaw))) or z < 0 or not -180 <= yaw <= 180:
+        raise ValueError("Invalid mount coordinates or yaw")
+    return x / 100, y / 100, z / 100, math.radians(yaw)
+
+
+def load_laser_mount(path):
+    try:
+        values = json.loads(path.read_text())
+        if (isinstance(values, list) and len(values) == 4
+                and all(type(value) in (float, int) and math.isfinite(value) for value in values)
+                and values[2] >= 0 and abs(values[3]) <= math.pi):
+            return tuple(values)
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def save_laser_mount(path, mount):
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        temporary.write_text(json.dumps(mount, allow_nan=False) + "\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 
 def lidar(args, state):
     config = write_yaml(state, "lidar.yaml", {

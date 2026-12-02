@@ -5,9 +5,14 @@ import sys
 from time import monotonic
 
 BOARD_NODE = "YB_Car_Node"
+ENCODER_PORTS_TOPIC = "wheel_encoder_ports"
 BOARD_OUTPUTS = {
     "odom_raw": "nav_msgs/msg/Odometry", "imu": "sensor_msgs/msg/Imu",
-    "scan": "sensor_msgs/msg/LaserScan", "battery": "std_msgs/msg/UInt16",
+    "battery": "std_msgs/msg/UInt16",
+}
+ENCODER_OUTPUTS = {
+    "wheel_encoders": "std_msgs/msg/Int64MultiArray",
+    "encoder_fault_ports": "std_msgs/msg/UInt16",
 }
 BOARD_INPUTS = {
     "cmd_vel": "geometry_msgs/msg/Twist", "beep": "std_msgs/msg/UInt16",
@@ -20,6 +25,10 @@ VERSION_REQUEST = bytes.fromhex("ff f8 07 50 51 00 9f")
 
 def board_namespace(value):
     return "/" + value.strip("/") if value.strip("/") else "/"
+
+
+def fault_ports(mask):
+    return ", ".join(f"M{port + 1}" for port in range(4) if mask & (1 << port))
 
 
 def unpack_version(data):
@@ -67,44 +76,79 @@ def check_microros(timeout, namespace):
     prefix = namespace.rstrip("/")
     rclpy.init()
     node = rclpy.create_node("lyo_microros_check")
+    expected_outputs = BOARD_OUTPUTS | ENCODER_OUTPUTS
     try:
         heard = {}
-        scan_has_hits = False
-        board_telemetry = ("odom_raw", "imu", "battery")
+        last_scan = last_valid_scan = float("-inf")
+        counts = fault = None
+        board_ok = encoders_advertised = encoders_ok = False
 
         def record(kind):
             def receive(message):
-                nonlocal scan_has_hits
+                nonlocal counts, fault
+                if kind == "wheel_encoders":
+                    if len(message.data) != 4:
+                        return
+                    counts = tuple(message.data)
+                elif kind == "encoder_fault_ports":
+                    if not 0 <= message.data <= 0xF:
+                        return
+                    fault = message.data
                 heard[kind] = monotonic()
-                if kind == "scan":
-                    scan_has_hits |= has_scan_returns(message)
             return receive
 
-        for kind, type_name in BOARD_OUTPUTS.items():
+        def receive_scan(message):
+            nonlocal last_scan, last_valid_scan
+            last_scan = monotonic()
+            if has_scan_returns(message):
+                last_valid_scan = last_scan
+
+        def fresh_board_output(key, outputs):
+            topic = f"{prefix}/{key}"
+            expected_type = expected_outputs[key]
+            if expected_type not in outputs.get(topic, ()) or monotonic() - heard.get(key, -math.inf) >= 1.6:
+                return False
+            sources = node.get_publishers_info_by_topic(topic)
+            return len(sources) == 1 and (sources[0].node_name, sources[0].node_namespace) == (BOARD_NODE, namespace)
+
+        for kind, type_name in expected_outputs.items():
             node.create_subscription(get_message(type_name), f"{prefix}/{kind}", record(kind),
                                      qos_profile_sensor_data)
-        stop = monotonic() + timeout
+        node.create_subscription(get_message("sensor_msgs/msg/LaserScan"), "/scan", receive_scan,
+                                 qos_profile_sensor_data)
+        started = monotonic()
+        stop = started + timeout
         while monotonic() < stop:
             rclpy.spin_once(node, timeout_sec=.15)
             if (BOARD_NODE, namespace) not in node.get_node_names_and_namespaces():
+                board_ok = encoders_advertised = encoders_ok = False
                 continue
             inputs = dict(node.get_subscriber_names_and_types_by_node(BOARD_NODE, namespace))
             outputs = dict(node.get_publisher_names_and_types_by_node(BOARD_NODE, namespace))
-            if (all(value in inputs.get(f"{prefix}/{key}", ()) for key, value in BOARD_INPUTS.items())
-                    and all(value in outputs.get(f"{prefix}/{key}", ()) for key, value in BOARD_OUTPUTS.items())
-                    and all(monotonic() - heard.get(key, float("-inf")) < 1.6 for key in board_telemetry)
-                    and all(len(node.get_publishers_info_by_topic(f"{prefix}/{key}")) == 1
-                            for key in board_telemetry)):
-                print(f"{prefix}/{BOARD_NODE}: cmd_vel, beep, S1/S2, odometry, IMU, LiDAR, battery")
-                print("ROS scan: valid ranges" if scan_has_hits else
-                      "ROS scan: messages without valid ranges" if "scan" in heard else "ROS scan: no messages yet")
-                return 0
+            board_ok = (all(value in inputs.get(f"{prefix}/{key}", ()) for key, value in BOARD_INPUTS.items())
+                        and all(fresh_board_output(key, outputs) for key in BOARD_OUTPUTS))
+            encoders_advertised = any(f"{prefix}/{key}" in outputs for key in ENCODER_OUTPUTS)
+            encoders_ok = encoders_advertised and all(fresh_board_output(key, outputs) for key in ENCODER_OUTPUTS)
+            now = monotonic()
+            if board_ok and (encoders_ok or not encoders_advertised) and now - last_valid_scan < 1.6 and now - started >= .5:
+                break
+        print(f"Board {prefix}/{BOARD_NODE}: " + (
+            "odometry, IMU and battery received" if board_ok else "missing or ambiguous board interface or telemetry"))
+        if encoders_ok:
+            print(f"Encoders FL/RL/FR/RR: {counts}. " +
+                  (f"Motor lock: no feedback on {fault_ports(fault)}." if fault else "No encoder fault reported."))
+        elif encoders_advertised:
+            print("Encoders: incomplete or stale encoder feedback.")
+        else:
+            print("Encoders: this board does not expose individual wheel counts or an encoder fault mask.")
+        now = monotonic()
+        print("LiDAR /scan: " + ("valid ranges" if now - last_valid_scan < 1.6 else
+              "messages without valid ranges" if now - last_scan < 1.6 else "no recent data"))
+        encoder_healthy = not encoders_advertised or (encoders_ok and fault == 0)
+        return 0 if board_ok and encoder_healthy else 1
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
-    print(f"Incomplete or ambiguous {prefix}/{BOARD_NODE} interface. Telemetry received: "
-          f"{', '.join(sorted(heard)) or 'none'}", file=sys.stderr)
-    return 1
 
 
 class MicroRosDrive:
@@ -114,20 +158,40 @@ class MicroRosDrive:
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Odometry
         from rclpy.qos import QoSProfile, qos_profile_sensor_data
+        from std_msgs.msg import Int64MultiArray, UInt16
 
         self.node, self.namespace = node, board_namespace(namespace)
         prefix = self.namespace.rstrip("/")
         self.twist = Twist
         self.velocity_topic, self.odom_topic = f"{prefix}/cmd_vel", f"{prefix}/odom_raw"
+        self.encoder_topic = f"{prefix}/{ENCODER_PORTS_TOPIC}"
         self.publisher = node.create_publisher(Twist, self.velocity_topic, QoSProfile(depth=1))
         node.create_subscription(Odometry, self.odom_topic, self.receive_odom, qos_profile_sensor_data)
+        node.create_subscription(UInt16, f"{prefix}/encoder_fault_ports", self.receive_fault, qos_profile_sensor_data)
+        node.create_subscription(Int64MultiArray, self.encoder_topic, self.receive_encoders, qos_profile_sensor_data)
         self.feedback = self.sent = self.valid_graph = False
+        self.encoder_fault_ports = 0
+        self.encoder_counts = None
         self.checked_at = float("-inf")
 
     def receive_odom(self, msg):
         twist = msg.twist.twist
         self.feedback = (bool(msg.header.frame_id) and
                          all(map(math.isfinite, (twist.linear.x, twist.linear.y, twist.angular.z))))
+
+    def receive_fault(self, msg):
+        if 0 <= msg.data <= 0xF:
+            self.encoder_fault_ports = msg.data
+
+    def receive_encoders(self, msg):
+        sources = self.node.get_publishers_info_by_topic(self.encoder_topic)
+        if (len(msg.data) == 4 and len(sources) == 1
+                and (sources[0].node_name, sources[0].node_namespace) == (BOARD_NODE, self.namespace)):
+            self.encoder_counts = tuple(msg.data)
+
+    def read_encoders(self):
+        counts, self.encoder_counts = self.encoder_counts, None
+        return counts
 
     def check_graph(self):
         now = monotonic()
@@ -146,7 +210,7 @@ class MicroRosDrive:
 
     def consume_feedback(self):
         fresh, self.feedback = self.feedback, False
-        return fresh and self.check_graph()
+        return fresh and not self.encoder_fault_ports and self.check_graph()
 
     def set_velocity(self, velocity, armed):
         if not armed or not self.check_graph():

@@ -17,19 +17,22 @@ from rclpy.action import ActionClient
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
 from rtabmap_msgs.msg import Info, OdomInfo
 from rtabmap_msgs.srv import PublishMap
-from sensor_msgs.msg import CompressedImage, Joy, LaserScan
+from sensor_msgs.msg import CompressedImage, LaserScan
 from std_msgs.msg import Float32MultiArray, Int32MultiArray, String
 from std_srvs.srv import Empty
+from tf2_ros import Buffer, TransformListener
 
 from ..camera import FrameRate
-from ..lidar import has_scan_returns
+from ..lidar import has_scan_returns, load_laser_mount, save_laser_mount
 from ..mapping_2d import latest_scan_checkpoint
 from ..ros_runtime import LAUNCHER_PATH
 from ..simulation import write_room_map
-from ..topics import CAMERA_RATES, JOY, JOY_VELOCITY, RGB, VISION, YOLO_DETECTIONS
+from ..topics import CAMERA_RATES, JOY_VELOCITY, RGB, VISION, YOLO_DETECTIONS
 from . import AI_VIEWS, DESKTOP_GROUPS, DESKTOP_ID, DESKTOP_NAME, DESKTOP_VIEWS, MAP_VIEWS
+from .autonomy import AutonomyMixin
 from .drive import DriveLink
 from .jobs import DesktopJobs
 from .layout import GROUP_CONTROLS, LayoutMixin, set_class
@@ -42,13 +45,20 @@ from .toolkit import Gdk, GLib, Gtk
 from .vision import VisionMixin
 
 
-class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, Gtk.ApplicationWindow):
+class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, AutonomyMixin,
+                    VisionMixin, Gtk.ApplicationWindow):
     def __init__(self, application, work, state, domain, drive_mode=None, simulation=False, sim_image=None,
                  *, odom_source="rf2o", laser_mount=None):
         super().__init__(application=application, title=f"{DESKTOP_NAME} · Giả lập" if simulation else DESKTOP_NAME)
         self.set_default_size(1160, 760)
         self.state = state
-        self.runtime = DesktopJobs(work, state, domain, simulation, odom_source=odom_source, laser_mount=laser_mount)
+        self.laser_mount_path = state / "laser-mount.json"
+        self.laser_mount_override = laser_mount is not None
+        self.restart_board_odom = False
+        if odom_source == "microros" and laser_mount is None:
+            laser_mount = load_laser_mount(self.laser_mount_path)
+        self.runtime = DesktopJobs(work, state, domain, simulation, odom_source=odom_source,
+                                   laser_mount=laser_mount, drive_mode=drive_mode)
         self.prepare_vision()
         self.map_path = write_room_map(state) if simulation else LAUNCHER_PATH.with_name("x3-slam-test.yaml")
         self.sim_image = sim_image
@@ -109,19 +119,26 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         rclpy.init(context=self.source_context, domain_id=domain)
         rclpy.init(context=self.nav_context, domain_id=self.runtime.nav_domain)
         self.node = rclpy.create_node("lyo_desktop", context=self.source_context)
+        self.laser_mount_buffer = Buffer() if self.runtime.microros_odom else None
+        self.laser_mount_listener = (TransformListener(self.laser_mount_buffer, self.node, spin_thread=False)
+                                     if self.laser_mount_buffer is not None else None)
         self.drive_link = DriveLink(self.node, drive_mode) if drive_mode else None
         self.board_panel = BoardPanel(self.node) if simulation else None
         self.nav_node = rclpy.create_node("lyo_desktop_nav", context=self.nav_context)
         self.planner = ActionClient(self.nav_node, ComputePathToPose, "/compute_path_to_pose")
-        if simulation:
+        self.prepare_autonomy()
+        self.nav_drive_available = bool(simulation or (drive_mode == "microros" and self.runtime.microros_odom))
+        if self.nav_drive_available:
             self.prepare_sim_navigation()
+        if self.nav_drive_available and not simulation:
+            self.nav_node.create_subscription(Twist, "/cmd_vel", self.receive_nav_velocity, qos_profile_sensor_data)
         self.planner_lifecycle = self.nav_node.create_client(GetState, "/planner_server/get_state")
         self.planner_probe = None
         self.planner_probe_at = self.planner_active_until = 0.0
         self.nav_start_deadline = None
         self.initial_pose = self.nav_node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 1)
         self.amcl_update = self.nav_node.create_client(Empty, "/request_nomotion_update")
-        self.virtual_joy = self.nav_node.create_publisher(Joy, JOY, 2)
+        self.drive_preview_pub = self.nav_node.create_publisher(Twist, JOY_VELOCITY, 2)
         self.executors = []
         for node in (self.node, self.nav_node):
             executor = SingleThreadedExecutor(context=node.context)
@@ -145,7 +162,6 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
                                           self.map_qos)
         self.nav_node.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", self.receive_amcl_pose,
                                           self.map_qos)
-        self.nav_node.create_subscription(Twist, JOY_VELOCITY, self.receive_joy, 3)
         for key in AI_VIEWS:
             topic = YOLO_DETECTIONS if key == "yolo" else f"{VISION}/{key}"
             self.node.create_subscription(String, topic, lambda msg, k=key: self.observation(k, msg),
@@ -166,12 +182,18 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.last[key] = monotonic()
 
     def observe_lidar(self, message):
-        self.mark("lidar" if has_scan_returns(message) else "lidar_empty")
+        if has_scan_returns(message):
+            self.mark("lidar")
+            self.auto_scan = message, monotonic()
+        else:
+            self.mark("lidar_empty")
+            self.auto_scan = None
 
     def observe_odometry(self, message):
         if (not self.runtime.microros_odom
                 or (message.header.frame_id, message.child_frame_id) == ("odom", self.runtime.base_frame)):
             self.mark("odom")
+            self.observe_auto_odometry(message)
 
     def observation(self, key, message):
         try:
@@ -184,6 +206,35 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
 
     def fresh(self, key, period=3):
         return monotonic() - self.last.get(key, -100000) < period
+
+    def external_laser_mount(self):
+        return (self.laser_mount_buffer is not None and self.laser_mount_buffer.can_transform(
+            self.runtime.base_frame, "laser_frame", Time()))
+
+    def laser_mount_needed(self):
+        return self.runtime.microros_odom and self.runtime.laser_mount is None and not self.external_laser_mount()
+
+    def apply_laser_mount(self, mount):
+        if self.laser_mount_override:
+            return "Phiên này dùng vị trí từ dòng lệnh. Mở Lyo bằng biểu tượng để chỉnh vị trí đã lưu."
+        if self.runtime.laser_mount is None and self.external_laser_mount():
+            return "Robot đã gửi vị trí LiDAR. Hãy chỉnh vị trí trong cấu hình robot."
+        normal = set(self.node.get_node_names())
+        if (self.closing or self.new_map_phase or (self.drive_link and self.drive_link.lease)
+                or any(self.runtime.owned(group) or self.external(group, normal)
+                       for group in ("mapping2d", "navigation"))):
+            return "Dừng lái, SLAM 2D và Nav2 trước khi đổi vị trí LiDAR."
+        if mount != self.runtime.laser_mount:
+            try:
+                save_laser_mount(self.laser_mount_path, mount)
+            except OSError:
+                return "Không lưu được vị trí. Kiểm tra quyền ghi thư mục làm việc rồi thử lại."
+            self.runtime.laser_mount = mount
+            self.last.pop("odom", None)
+            self.restart_board_odom = True
+            self.runtime.stop("board-odom")
+        self.notice.set_text("Đã lưu vị trí LiDAR.")
+        return None
 
     def open_logs(self, _):
         Gtk.show_uri_on_window(self, self.runtime.log_dir.as_uri(), Gdk.CURRENT_TIME)
@@ -202,12 +253,12 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         if group == "mapping2d":
             return "slam_toolbox" in normal
         if group == "mapping3d":
-            return "rtabmap" in normal or "x3_rgbd_local" in normal
+            return "rtabmap" in normal or ("x3_rgbd_local" in normal and not self.runtime.owned("orbslam2"))
         if group == "vision":
             name = "x3_yolo" if self.mode == "yolo" else f"x3_vision_{self.mode}"
             return name in normal
         if group == "navigation":
-            return bool(set(self.nav_node.get_node_names()) & {"amcl", "planner_server", "x3_gamepad_teleop"})
+            return bool(set(self.nav_node.get_node_names()) & {"amcl", "planner_server"})
         return self.http_up
 
     def start_inputs(self, normal):
@@ -242,6 +293,14 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         if self.external(group, normal):
             self.notice.set_text(f"{DESKTOP_GROUPS[group]} đang chạy ngoài Lyo.")
             return
+        if group in ("mapping2d", "navigation"):
+            if self.laser_mount_needed():
+                self.notice.set_text("Nhập vị trí LiDAR để dùng odometry MicroROS với bản đồ.")
+                self.pi_link.open_mount_editor()
+                return
+            if self.restart_board_odom:
+                self.notice.set_text("Đang áp dụng vị trí LiDAR. Hãy thử lại sau vài giây.")
+                return
         if group == "navigation" and not self.map_path.is_file():
             self.notice.set_text("Chọn một bản đồ 2D cho Nav2.")
             return
@@ -263,7 +322,12 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             return
         if group == "navigation":
             self.clear_planner_state()
+            if self.nav_drive_available:
+                self.nav_position_set_at = None
         if group == "mapping3d":
+            if self.runtime.owned("orbslam2"):
+                self.notice.set_text("Dừng ORB-SLAM2 trước khi mở RTAB-Map.")
+                return
             self.odometry_info = None
             self.map3d_node_id = None
             self.last.pop("rgbd_info", None)
@@ -280,7 +344,26 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         else:
             self.start_group(group)
 
+    def toggle_orbslam(self, _):
+        if self.runtime.owned("orbslam2"):
+            self.runtime.stop("orbslam2")
+            self.notice.set_text("Đang lưu bản đồ ORB-SLAM2…")
+            return
+        if self.runtime.owned("mapping3d") or self.external("mapping3d", set(self.node.get_node_names())):
+            self.notice.set_text("Dừng RTAB-Map trước khi quét bằng ORB-SLAM2.")
+            return
+        try:
+            commands = self.runtime.specs("orbslam2", self.map_path)
+        except (OSError, ValueError) as error:
+            self.notice.set_text(str(error))
+            return
+        self.cloud = None
+        if self.runtime.start_commands("orbslam2", commands):
+            self.notice.set_text(f"Đang tạo bản đồ ORB-SLAM2 trong {self.runtime.orb_map}.")
+
     def stop_groups(self, group=None):
+        if group is None or (self.auto_mode and group in ("mapping2d", "vision", "navigation")):
+            self.stop_autonomy()
         if group in (None, "navigation"):
             self.stop_manual_drive()
         if self.new_map_phase and group in (None, "mapping2d"):
@@ -291,7 +374,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
 
     def stop_running_groups(self, group):
         if group in (None, "navigation"):
-            if self.runtime.simulation:
+            if self.nav_drive_available:
                 self.cancel_sim_navigation()
             self.nav_start_deadline = None
             self.clear_planner_state()
@@ -299,13 +382,15 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             self.vision_enabled = False
             self.select_vision()
         if group is None:
-            for key in ("mapping2d", "mapping3d", "vision", "navigation", "llm"):
+            for key in ("mapping2d", "mapping3d", "orbslam2", "vision", "navigation", "llm"):
                 self.runtime.stop(key)
         else:
             self.runtime.stop(group)
 
     def result_text(self):
         mode = self.mode
+        if self.auto_mode and mode != "plan":
+            return self.auto_status
         if self.pose_tool:
             return ""
         if mode == "map2d":
@@ -313,6 +398,13 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
                 return ""
             return "Điểm cam là LiDAR · cuộn để phóng và kéo để dịch bản đồ"
         if mode == "map3d":
+            if self.runtime.owned("orbslam2"):
+                if self.runtime.stopping("orbslam2"):
+                    return "Đang lưu bản đồ ORB-SLAM2…"
+                return (f"{self.cloud[0]:,} điểm · lưu PCD và OctoMap khi dừng" if self.cloud is not None
+                        else "Đang chờ ảnh RGB-D có đủ chi tiết cho ORB-SLAM2.")
+            if "orbslam2" in self.runtime.errors:
+                return self.runtime.errors["orbslam2"]
             current = self.runtime.saved_3d_map
             result = [f"Bản đồ đã lưu · {current.name}" if current else self.map3d_status()]
             if current:
@@ -324,7 +416,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             return (f"{self.opened_map.parent.name} / {self.opened_map.name} · cuộn để phóng"
                     if self.opened_map else "")
         if mode == "plan":
-            if self.runtime.simulation and self.sim_goal_status:
+            if self.nav_drive_available and self.sim_goal_status:
                 return self.sim_goal_status
             return self.plan_status or "Bấm vào ô trống để chọn điểm đầu, sau đó chọn điểm đích."
         if mode == "drive":
@@ -345,6 +437,10 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
                                                                    "Kéo chuột trên ảnh để chọn mục tiêu")
         if mode == "yolo":
             return ", ".join(item["label"] for item in result.get("detections", [])[:8]) or "Chưa thấy vật thể"
+        if mode == "hands":
+            gestures = [item["gesture"] for item in result.get("detections", []) if item.get("gesture")]
+            if gestures:
+                return " · ".join(gestures)
         if mode == "line" and result.get("found"):
             heading = result.get("heading_deg")
             return f"Đã thấy vạch · góc {heading:+.1f}°" if heading is not None else "Đã thấy vạch"
@@ -402,6 +498,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.retry_lidar.set_visible(board_error or (shared_inputs and "lidar" in self.runtime.errors))
         self.retry_lidar.set_label("Thử lại cảm biến" if board_error else "Thử lại LiDAR")
         self.retry_lidar.set_sensitive(not self.runtime.owned("board-odom" if board_error else "lidar"))
+        needs_mount = self.laser_mount_needed()
         for group, (status, button) in self.rows.items():
             group_jobs = [item for item in self.runtime.jobs.values() if item[0] == group]
             owned = bool(group_jobs)
@@ -426,7 +523,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
                 if outside:
                     label += " · ngoài ứng dụng"
             else:
-                label = "Đã dừng"
+                label = ("Chưa đặt vị trí LiDAR" if needs_mount and group in ("mapping2d", "navigation")
+                         else "Đã dừng")
             status.set_text(label)
             problem = group in self.runtime.errors or (owned and group in ("mapping2d", "navigation")
                                                         and "lidar" in self.runtime.errors)
@@ -441,8 +539,9 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
                 button.set_label("Đang lưu…")
             elif changing_map == "starting":
                 button.set_label("Đang chuẩn bị…")
-            button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map))
-        for page, groups in (("map", ("mapping2d", "mapping3d", "lidar")),
+            other_mapper = group == "mapping3d" and self.runtime.owned("orbslam2")
+            button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map or other_mapper))
+        for page, groups in (("map", ("mapping2d", "mapping3d", "orbslam2", "lidar")),
                              ("vision", ("vision",)), ("navigation", ("navigation", "lidar"))):
             self.page_errors[page].set_visible(any(group in self.runtime.errors for group in groups))
         self.save.set_sensitive(self.fresh("map", 30) and not self.new_map_phase and not self.closing)
@@ -455,16 +554,19 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.resume_scan.set_sensitive(can_resume)
         self.resume_recent.set_sensitive(bool(self.checkpoint_map) and not self.new_map_phase and not self.closing)
         can_change_3d = not (discovering or self.closing or self.runtime.owned("mapping3d")
-                             or self.external("mapping3d", normal))
+                             or self.runtime.owned("orbslam2") or self.external("mapping3d", normal))
         self.open_3d.set_sensitive(can_change_3d)
         self.live_3d.set_sensitive(can_change_3d and self.runtime.saved_3d_map is not None)
+        self.orb_scan.set_label("Dừng và lưu ORB-SLAM2" if self.runtime.owned("orbslam2") else "Quét ORB-SLAM2")
+        self.orb_scan.set_sensitive(not self.closing and not self.runtime.stopping("orbslam2"))
         self.calibrate_line.set_sensitive(self.frame is not None and monotonic() - self.frame_time < 3)
         self.reset_line.set_sensitive(self.runtime.line_hsv is not None)
         self.result.set_text(self.result_text())
         now = monotonic()
         self.refresh_manual_drive(now)
-        if self.runtime.simulation:
+        if self.nav_drive_available:
             self.refresh_sim_navigation()
+        self.refresh_assist_buttons()
         rate = self.render_rate.rate(now)
         camera_view = self.mode not in (*MAP_VIEWS, "drive")
         preview_status = []
@@ -500,12 +602,22 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             for _ in range(6):
                 executor.spin_once(timeout_sec=0)
         now = monotonic()
-        self.tick_manual_drive(now)
+        if self.auto_mode:
+            self.tick_autonomy(now)
+        else:
+            self.tick_manual_drive(now)
+        self.refresh_encoder_counts(now)
         if self.plan_pending and now > self.plan_deadline:
             self.plan_generation += 1
             self.plan_pending = False
             self.plan_status = "Hết thời gian tính đường. Hãy thử lại."
+        previous_orb_map = self.runtime.saved_orb_map
         self.runtime.poll()
+        if self.runtime.saved_orb_map != previous_orb_map:
+            self.notice.set_text(f"Đã lưu PCD và OctoMap trong {self.runtime.saved_orb_map}.")
+        if self.restart_board_odom and not self.closing and not self.runtime.owned("board-odom"):
+            self.restart_board_odom = False
+            self.runtime.start("board-odom", None)
         if self.nav_start_deadline is not None:
             if self.planner_ready() or not self.runtime.owned("navigation"):
                 self.nav_start_deadline = None
@@ -572,7 +684,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
     def finish_close(self):
         self.closing = True
         self.stop_manual_drive()
-        if self.runtime.simulation:
+        if self.nav_drive_available:
             self.cancel_sim_navigation()
         self.runtime.stop()
         self.notice.set_text("Đang dừng các chức năng…")
@@ -587,6 +699,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         GLib.source_remove(self.tick_source)
         for executor in self.executors:
             executor.shutdown()
+        if self.laser_mount_listener:
+            self.laser_mount_listener.unregister()
         for node in (self.node, self.nav_node):
             context = node.context
             node.destroy_node()

@@ -22,7 +22,7 @@ test -f "$LYO_ROOT/rosmaster_x3.py"
 mkdir -p "$LYO_WORK/rf2o_ws/src"
 
 sudo apt update
-sudo apt install git curl cmake pkg-config build-essential \
+sudo apt install git curl cmake pkg-config build-essential iputils-ping \
   python3-colcon-common-extensions python3-venv python3-yaml \
   python3-numpy python3-opencv python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
   libboost-dev libeigen3-dev libopencv-dev libpcl-dev \
@@ -30,7 +30,7 @@ sudo apt install git curl cmake pkg-config build-essential \
   ros-humble-slam-toolbox ros-humble-navigation2 ros-humble-nav2-bringup \
   ros-humble-rtabmap-ros ros-humble-image-transport-plugins \
   ros-humble-sensor-msgs-py ros-humble-cv-bridge ros-humble-message-filters \
-  ros-humble-joy ros-humble-teleop-twist-joy ros-humble-robot-state-publisher
+  ros-humble-robot-state-publisher
 ```
 
 Biên dịch RF2O để tạo `/odom` từ LiDAR. [Mã nguồn RF2O cho ROS 2](https://github.com/MAPIRlab/rf2o_laser_odometry/tree/ros2)
@@ -277,7 +277,7 @@ python3 rosmaster_x3.py --udp-only slam --scan-topic /x3/scan/stable \
   --posegraph "$LYO_WORK/maps/phong" --start-pose 0.0 0.0 0.0
 ```
 
-### AMCL, Nav2 và tay cầm thử
+### AMCL và Nav2
 
 Giữ `scan-stable` và `odometry` đang chạy trên miền 20. Dùng terminal riêng cho cầu chuyển dữ liệu. Chọn `amcl` nếu chỉ cần định vị, hoặc `nav2` nếu muốn tính đường cùng AMCL. Thay ba số ví dụ sau `--initial-pose` bằng vị trí X, Y và hướng thật của xe trên bản đồ. X và Y tính theo mét, góc tính theo radian.
 
@@ -289,11 +289,7 @@ python3 rosmaster_x3.py --domain 85 --udp-only amcl "$LYO_WORK/maps/phong.yaml" 
 python3 rosmaster_x3.py --domain 85 --udp-only nav2 "$LYO_WORK/maps/phong.yaml" --initial-pose 0.0 0.0 0.0
 ```
 
-Để thử tay cầm đã được Ubuntu nhận, chạy dòng dưới trong miền 85. Dùng `--no-device` khi chỉ cần bộ chuyển đổi từ tín hiệu Joy giả lập. Đầu ra thử là `/x3/teleop/joy_cmd_vel`.
-
-```bash
-python3 rosmaster_x3.py --domain 85 --udp-only gamepad --device 0
-```
+Các nút hướng trong chế độ xem tín hiệu phát `/x3/teleop/joy_cmd_vel` ở miền điều hướng riêng. Dùng cửa sổ **Giả lập** để xe ảo chạy tới đích theo Nav2.
 
 ### Nhận diện và LLM
 
@@ -335,7 +331,7 @@ python3 rosmaster_x3.py --udp-only llm "LiDAR đo được gì phía trước?"
 
 ### Kết nối Pi 5 khi trình diễn ngoài nhà
 
-Trong cửa sổ Lyo thường, bấm **Kết nối Pi 5** để xem địa chỉ và tình trạng LiDAR, Orbbec, odometry. Dữ liệu truyền qua ROS 2 trên mạng nội bộ. SSH dùng khi cần quản trị Pi.
+Trong cửa sổ Lyo thường, bấm **Kết nối Pi 5** để xem phản hồi mạng của Pi, tình trạng LiDAR và Orbbec, cùng nguồn odometry đang phát. RF2O tính odometry trên Ubuntu. Dữ liệu truyền qua ROS 2 trên mạng nội bộ. SSH dùng khi cần quản trị Pi.
 
 Với hai máy đã được ghép hồ sơ **Lyo-Demo**:
 
@@ -353,12 +349,29 @@ Dịch vụ trong `deploy/pi5/` đợi thiết bị của bo rồi chạy Agent 
 
 ## 7. Mô phỏng Lyo ngay trên Ubuntu
 
+### Chế độ tự lái và bản đồ 3D bổ sung
+
+- Trong **Điều hướng → Tính đường**, chọn điểm đầu và điểm đích hoặc bật **Chọn nhiều điểm** để đi qua các điểm theo thứ tự. Trên xe thật, chế độ MicroROS cần odometry từ bo, vị trí LiDAR, số xung M1–M4 đang cập nhật và vị trí AMCL do người dùng đặt. Lyo chỉ chuyển lệnh trong phiên tự lái được bật rõ ràng.
+- Trong **Nhận diện**, có nút bám vạch và bám mục tiêu màu hoặc KCF. Hai chế độ bám mục tiêu cần độ sâu đã ghép với ảnh màu. Mất mục tiêu sẽ khóa phiên lái. Trong **Đọc mã QR**, có thể tạo ảnh PNG từ nội dung nhập trên máy.
+- Trong **Điều khiển thử**, LiDAR có chế độ tránh vật cản, bám cụm điểm gần phía trước và chỉ báo cảnh giới. Cụm điểm không dùng để nhận dạng người. **Dừng** khóa lái. Khi LiDAR thiếu vùng quan sát cần thiết, bộ điều khiển giữ tốc độ bằng 0.
+- **Tuần tra theo hình** dùng odometry để đi theo tam giác, hình vuông, hình bình hành hoặc vòng tròn tính từ vị trí hiện tại. Chọn kích thước và tùy chọn **Lặp vòng** trước khi bắt đầu. LiDAR chặn chuyển động theo hướng có vật cản gần.
+- Khi đang quét 2D, **Tự khám phá** tìm đường tiếp cận vùng biên chưa quét qua các ô trống đã biết. Chế độ dừng nếu mất định vị, thiếu dữ liệu hoặc không còn biên có thể tiếp cận.
+- **Bản đồ → 3D → Quét ORB-SLAM2** dùng ảnh RGB-D đã căn chỉnh. Khi dừng phiên có dữ liệu, Lyo lưu đám mây PCL thành `map.pcd` và cây chiếm chỗ thành `map.bt` trong thư mục phiên. Phiên RTAB-Map tiếp tục dùng các tệp bản đồ riêng.
+
+Để cài bộ ORB-SLAM2 tùy chọn trên Ubuntu với ROS 2 Humble, cần `libopencv-dev`, `libpcl-dev`, `liboctomap-dev`, `libboost-serialization-dev`, `ros-humble-cv-bridge` và `ros-humble-pcl-conversions`. Từ thư mục dự án, nạp môi trường ROS rồi chạy:
+
+```bash
+bash deploy/orbslam2/build.sh "$LYO_WORK/lyo-orbslam2"
+```
+
+Quá trình cài biên dịch lõi ORB-SLAM2 từ bản nguồn được ghim phiên bản trong thư mục làm việc. [Nguồn ORB-SLAM2](https://github.com/raulmur/ORB_SLAM2) · [Mã nguồn nhánh dùng để biên dịch](https://github.com/pfedom/orb_slam_2_ros2)
+
 Mở Lyo bình thường và bấm **Giả lập** ở đầu cửa sổ. Cửa sổ **LyoRobotLidar · Giả lập** tự tạo phòng ảo, bo MicroROS ảo, LiDAR, odometry và camera RGB-D. Pi, bo và động cơ có thể để rút dây. Mô phỏng dùng miền ROS 169 và Nav2 dùng miền 170 trên máy Ubuntu. Bản đồ và nhật ký giả lập lưu riêng trong `$LYO_WORK/x3-simulation/`.
 
 | Bài thử | Cách dùng |
 | --- | --- |
-| Lái và encoder | Vào **Điều hướng → Điều khiển thử**, bật **Bật lái giả lập**, giữ nút hướng rồi nhả. Xem encoder M1–M4 và thử dừng bằng **Dừng**. Xe ảo bị chặn khi đến sát tường hoặc vật cản. |
-| Bo MicroROS | Bấm **Bo MicroROS** để thử servo S1/S2, còi, nút bo, LED, pin yếu và IMU. **Ngắt agent** dừng động cơ ảo và tạm dừng dữ liệu của bo. **Nối lại agent** khôi phục dữ liệu. **Khởi động lại bo** đặt hai servo về vị trí ban đầu. Sau khi **Đặt mốc đo**, hãy lái hoặc xoay xe và xem độ dời và góc quay. |
+| Lái và encoder | Vào **Điều hướng → Điều khiển thử** để xem số xung tích lũy từng cổng M1–M4. Bật **Bật lái giả lập**, giữ nút hướng rồi nhả để xem số đếm thay đổi. Có thể dừng bằng **Dừng**. Xe ảo bị chặn khi đến sát tường hoặc vật cản. |
+| Bo MicroROS | Bấm **Bo MicroROS** để thử nút bo, LED, pin yếu và IMU. **Ngắt agent** dừng động cơ ảo và tạm dừng dữ liệu của bo. **Nối lại agent** khôi phục dữ liệu. Sau khi **Đặt mốc đo**, hãy lái hoặc xoay xe và xem độ dời và góc quay. |
 | SLAM 2D | Vào **Bản đồ → 2D → Bắt đầu quét**. Chuyển qua bảng lái để di chuyển xe ảo, sau đó trở lại bản đồ để **Dừng và lưu**. |
 | AMCL và Nav2 | Vào **Điều hướng → Tính đường**, chọn **Chạy Nav2** với bản đồ khu phòng ảo mặc định. Chọn điểm đầu và đích để xem đường, rồi bấm **Chạy tới đích giả lập**. Có thể hủy lượt chạy trong cùng màn hình. |
 | Camera và nhận diện | Vào **Camera** để xem phòng ảo. Phòng có vạch vàng, mục tiêu đỏ và QR mẫu. Vào **Nhận diện** để chọn chế độ hoặc **Bản đồ → 3D** để thử RTAB-Map. Để thử người, tay, khuôn mặt hoặc vật thể cụ thể, mở mô phỏng với ảnh thử riêng. |
@@ -420,9 +433,18 @@ ros2 run micro_ros_agent micro_ros_agent serial --dev "$YAHBOOM_PORT" -b 921600
 python3 rosmaster_x3.py --domain 20 --udp-only microros-check
 ```
 
-`microros-check` chỉ đọc. Bo có thể gửi bản tin `/scan` với toàn bộ khoảng cách bằng 0 khi chưa có LiDAR MS200. Với YDLIDAR S2, nối đầu chuyển USB của S2 vào Pi và dùng container `ydlidar-s2`. Chọn đúng cổng của S2, tách khỏi cổng USB của bo. Lyo báo **LiDAR · không có điểm đo** khi chỉ thấy bản tin rỗng và bỏ qua chúng khi cấp dữ liệu cho SLAM hay Nav2.
+`microros-check` chỉ đọc và báo riêng bo, encoder và LiDAR. Firmware gốc có thể phát `/scan` rỗng. Firmware Lyo phát số đếm và lỗi từng cổng encoder, còn YDLIDAR S2 phát `/scan` qua container `ydlidar-s2` trên Pi. Lyo báo **LiDAR · không có điểm đo** khi chỉ thấy bản tin rỗng và bỏ qua chúng khi cấp dữ liệu cho SLAM hay Nav2.
 
-Trên Ubuntu, chạy Lyo với `--odom-source microros` để lấy `/odom_raw` từ MicroROS, đưa lên `/odom` và phát TF `odom → base_footprint`. Có thể thêm `export LYO_ODOM_SOURCE=microros` vào `$LYO_WORK/x3-env.sh` để lần sau mở Lyo bình thường. Chế độ này dùng odometry của bo ngay cả khi LiDAR và camera rút dây. Để chạy bản đồ với nguồn này, cần thêm TF `base_footprint → laser_frame` theo vị trí lắp LiDAR. Nếu chưa có TF từ URDF, truyền số đo bằng `--laser-mount X Y Z YAW`, theo mét và radian.
+Trên Ubuntu, chạy Lyo với `--odom-source microros` để lấy `/odom_raw` từ MicroROS, đưa lên `/odom` và phát TF `odom → base_footprint`. Có thể thêm `export LYO_ODOM_SOURCE=microros` vào `$LYO_WORK/x3-env.sh` để lần sau mở Lyo bình thường. Chế độ này dùng odometry của bo ngay cả khi LiDAR và camera rút dây.
+
+Để chạy bản đồ với odometry MicroROS, bấm **Kết nối Pi 5 → Vị trí LiDAR**. Lấy tâm hình chữ nhật bốn bánh chiếu xuống sàn làm mốc. Đo tới tâm mặt quét LiDAR theo bốn giá trị sau.
+
+- **X** tính bằng cm, dương về phía mũi xe.
+- **Y** tính bằng cm, dương về bên trái xe khi nhìn theo mũi xe.
+- **Z** tính bằng cm từ sàn tới mặt phẳng quét của LiDAR.
+- **Góc 0° LiDAR** tính từ hướng thẳng của mũi xe tới tia 0° trong dữ liệu quét, dương khi lệch trái. Nếu chưa biết tia 0° nằm ở đâu, để xe đứng yên và dùng một vật làm mốc trong bản quét.
+
+Lyo lưu số đo cho lần mở tiếp theo. Nếu cấu hình robot đã cung cấp TF tới `laser_frame`, Lyo dùng TF có sẵn. Với terminal, `--laser-mount X Y Z YAW` vẫn nhận mét và radian.
 
 ```bash
 python3 rosmaster_x3.py --domain 20 app --work-dir "$LYO_WORK" --odom-source microros
@@ -437,7 +459,9 @@ python3 rosmaster_x3.py --domain 20 --udp-only drive-board --microros
 python3 rosmaster_x3.py --domain 20 app --work-dir "$LYO_WORK" --drive-mode microros
 ```
 
-Nút **Cho phép lái bo MicroROS** cần phản hồi `/odom_raw` từ đúng node, sau đó mới phát `/cmd_vel` qua phiên có giới hạn tốc độ. Bo công bố odometry thay cho số đếm riêng M1–M4. Cơ chế dừng phía Pi gửi lệnh 0 khi mất lệnh lái hoặc mất phản hồi. Nếu chính liên kết với bo mất, cần xác nhận watchdog của firmware và cách cắt nguồn trên xe thật. Phần tích hợp này đã thử với bo ảo.
+Nút **Cho phép lái bo MicroROS** cần phản hồi `/odom_raw` từ đúng node, sau đó mới phát `/cmd_vel` qua phiên có giới hạn tốc độ. Firmware Lyo bổ sung số đếm từng bánh và hiển thị cổng mất xung trong bảng lái. Cơ chế dừng phía Pi gửi lệnh 0 khi mất lệnh lái hoặc mất phản hồi. Kiểm tra watchdog của firmware và cách cắt nguồn trong lượt thử xe thật. Phần tích hợp này đã thử với bo ảo.
+
+Bảng lái MicroROS hiển thị số xung theo cổng M1–M4 khi đầu nối trên Pi nhận `/wheel_encoder_ports` từ firmware Lyo. Bạn có thể đọc số đếm khi khóa lái. Dấu gạch ngang báo chưa có dữ liệu hoặc luồng đã ngắt.
 
 ### Firmware ESP32-S3 thử nghiệm cho bánh Mecanum
 

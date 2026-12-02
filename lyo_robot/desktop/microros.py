@@ -6,10 +6,10 @@ from time import monotonic
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Imu
-from std_msgs.msg import Int32, UInt16, UInt16MultiArray
+from std_msgs.msg import UInt16, UInt16MultiArray
 from std_srvs.srv import SetBool, Trigger
 
-from ..microros import SERVO_LIMITS, SIM_BOARD
+from ..microros import SIM_BOARD
 from .toolkit import GLib, Gtk
 
 
@@ -23,8 +23,6 @@ class BoardPanel:
         node.create_subscription(UInt16, "/battery", self.receive_voltage, qos_profile_sensor_data)
         node.create_subscription(Odometry, "/odom", self.receive_pose, qos_profile_sensor_data)
         node.create_subscription(Imu, "/imu/data", self.receive_imu, qos_profile_sensor_data)
-        self.beep = node.create_publisher(UInt16, "/beep", 1)
-        self.servos = {channel: node.create_publisher(Int32, f"/{channel}", 1) for channel in SERVO_LIMITS}
         self.services = {key: node.create_client(service, f"{SIM_BOARD}/{key}")
                          for key, service in (("agent", SetBool), ("low_battery", SetBool),
                                               ("key", Trigger), ("reset", Trigger))}
@@ -56,27 +54,7 @@ class BoardPanel:
         panel.pack_start(self.readings, False, False, 0)
         panel.pack_start(Gtk.Separator(), False, False, 0)
 
-        self.outputs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for index, (key, (low, high)) in enumerate(SERVO_LIMITS.items(), 2):
-            row = Gtk.Box(spacing=8)
-            caption = Gtk.Label(label=key.replace("servo_s", "Servo S") + " (°)", xalign=0)
-            angle = Gtk.SpinButton.new_with_range(low, high, 1)
-            angle.set_value(self.state[index] - 90 if self.state else 0)
-            angle.set_numeric(True)
-            caption.set_mnemonic_widget(angle)
-            row.pack_start(caption, True, True, 0)
-            row.pack_start(angle, False, False, 0)
-            apply = Gtk.Button(label="Đặt góc")
-            apply.get_accessible().set_name(f"Đặt góc {caption.get_text()}")
-            apply.connect("clicked", lambda _, channel=key, spin=angle: self.set_angle(channel, spin))
-            row.pack_start(apply, False, False, 0)
-            self.outputs.pack_start(row, False, False, 0)
-        self.outputs.pack_start(self.buttons(
-            ("Còi 300 ms", lambda _: self.beep.publish(UInt16(data=300))),
-            ("Giữ còi", lambda _: self.beep.publish(UInt16(data=1))),
-            ("Tắt còi", lambda _: self.beep.publish(UInt16(data=0))),
-            ("Bấm nút bo", lambda _: self.request("key", Trigger.Request())),
-        ), False, False, 0)
+        self.outputs = self.buttons(("Bấm nút bo", lambda _: self.request("key", Trigger.Request())))
         panel.pack_start(self.outputs, False, False, 0)
         panel.pack_start(Gtk.Separator(), False, False, 0)
         self.agent_button = Gtk.Button(label="Ngắt agent")
@@ -112,10 +90,6 @@ class BoardPanel:
             self.reference = self.pose
             self.feedback.set_text("Đã đặt mốc để đo độ dời và góc quay.")
 
-    def set_angle(self, channel, spin):
-        spin.update()
-        self.servos[channel].publish(Int32(data=spin.get_value_as_int()))
-
     def request(self, key, data):
         client = self.services[key]
         if client.service_is_ready():
@@ -129,7 +103,7 @@ class BoardPanel:
 
     def refresh(self):
         fresh = self.state is not None and monotonic() - self.received < 1.
-        online, beep, s1, s2, led, reset = self.state if fresh else (0, 0, 90, 90, 0, 0)
+        online, _, _, _, led, reset = self.state if fresh else (0, 0, 0, 0, 0, 0)
         self.outputs.set_sensitive(bool(online))
         self.agent_button.set_sensitive(fresh and not reset)
         self.agent_button.set_label("Ngắt agent" if online else "Nối lại agent")
@@ -139,9 +113,7 @@ class BoardPanel:
             status = "Đang khởi động" if reset else ("Đã kết nối" if online else "Mất kết nối")
             volts = "–" if self.voltage is None or not online else f"{self.voltage:.1f} V"
             rate = "–" if self.gyro is None or not online else f"{math.degrees(self.gyro):+.1f} °/s"
-            report = (f"{status}   ·   Pin {volts}   ·   LED {'sáng' if led else 'tắt'}\n"
-                      f"Còi {'đang bật' if beep else 'tắt'}   ·   S1 {s1 - 90}°   ·   S2 {s2 - 90}°\n"
-                      f"IMU {rate}")
+            report = f"{status}   ·   Pin {volts}   ·   LED {'sáng' if led else 'tắt'}\nIMU {rate}"
             if self.reference and self.pose and online:
                 x, y, yaw = (value - start for value, start in zip(self.pose, self.reference))
                 report += f"   ·   Từ mốc {math.hypot(x, y):.2f} m / {math.degrees(math.remainder(yaw, math.tau)):+.1f}°"

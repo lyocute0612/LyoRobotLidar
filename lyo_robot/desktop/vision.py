@@ -8,9 +8,37 @@ from time import monotonic
 
 from ..vision.color_line import valid_hsv
 from . import AI_VIEWS
+from .toolkit import Gtk
 
 
 class VisionMixin:
+    def create_qr_image(self, _):
+        dialog = Gtk.Dialog(title="Tạo mã QR", transient_for=self, modal=True)
+        dialog.add_button("Hủy", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Chọn nơi lưu", Gtk.ResponseType.OK)
+        entry = Gtk.Entry(placeholder_text="Nội dung hoặc liên kết", activates_default=True)
+        entry.get_accessible().set_name("Nội dung mã QR")
+        box = dialog.get_content_area()
+        box.set_border_width(12)
+        box.add(entry)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        entry.show()
+        response = dialog.run()
+        text = entry.get_text()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or not text.strip():
+            return
+        chooser = Gtk.FileChooserNative.new("Lưu mã QR", self, Gtk.FileChooserAction.SAVE, "Lưu PNG", "Hủy")
+        chooser.set_current_name("lyo-qr.png")
+        chooser.set_do_overwrite_confirmation(True)
+        filename = chooser.get_filename() if chooser.run() == Gtk.ResponseType.ACCEPT else None
+        chooser.destroy()
+        if filename:
+            command = self.runtime.command("qr-file", "make-qr", filename, "--", text,
+                                           python=self.runtime.work / "x3-vision/advanced-venv/bin/python")
+            self.background(command, 8, lambda ok, error: self.notice.set_text(
+                "Đã lưu mã QR." if ok else f"Không tạo được mã QR. {error}"))
+
     def prepare_vision(self):
         self.line_profile = self.state / "line-hsv.json"
         try:

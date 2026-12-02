@@ -88,6 +88,8 @@ static void drive_task(void *unused)
         feedback.pose = drive.pose;
         feedback.velocity = drive.measured;
         memcpy(feedback.counts, drive.wheel_counts, sizeof(feedback.counts));
+        drive_encoder_port_counts(&drive, feedback.port_counts);
+        feedback.encoder_fault_ports = drive.encoder_fault_ports;
         portEXIT_CRITICAL(&lock);
         vTaskDelayUntil(&deadline, pdMS_TO_TICKS(10));
     }

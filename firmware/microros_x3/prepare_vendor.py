@@ -76,8 +76,10 @@ def main():
     configuration = json.loads(meta.read_text())
     flags = configuration["names"]["rmw_microxrcedds"]["cmake-args"]
     for i, flag in enumerate(flags):
-        if flag.startswith(("-DRMW_UXRCE_MAX_PUBLISHERS=", "-DRMW_UXRCE_MAX_SUBSCRIPTIONS=")):
-            flags[i] = flag.split("=")[0] + "=4"
+        if flag.startswith("-DRMW_UXRCE_MAX_PUBLISHERS="):
+            flags[i] = "-DRMW_UXRCE_MAX_PUBLISHERS=6"
+        elif flag.startswith("-DRMW_UXRCE_MAX_SUBSCRIPTIONS="):
+            flags[i] = "-DRMW_UXRCE_MAX_SUBSCRIPTIONS=4"
     meta.write_text(json.dumps(configuration, indent=4) + "\n")
     cmake = component / "CMakeLists.txt"
     cmake.write_text(cmake.read_text().replace("add_dependencies(libmicroros-prebuilt libmicroros_project)",

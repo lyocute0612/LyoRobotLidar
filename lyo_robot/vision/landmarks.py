@@ -5,6 +5,25 @@ import os
 from pathlib import Path
 from time import monotonic_ns
 
+
+def hand_gesture(points):
+    """Report a few distinctive finger poses independently of left/right hand."""
+    fingers = ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20))
+    if len(points) < 21 or not all(points[i] for finger in fingers for i in finger):
+        return None
+    extended = []
+    for base, joint, tip in fingers:
+        a, b, c = points[base], points[joint], points[tip]
+        left = tuple(x - y for x, y in zip(a, b))
+        right = tuple(x - y for x, y in zip(c, b))
+        length = math.hypot(*left) * math.hypot(*right)
+        extended.append(bool(length and sum(x * y for x, y in zip(left, right)) / length < -.74))
+    return {(False, False, False, False): "Nắm tay",
+            (True, False, False, False): "Chỉ tay",
+            (True, True, False, False): "Hai ngón",
+            (True, True, True, True): "Bàn tay mở"}.get(tuple(extended))
+
+
 def mediapipe_observer(args, resources):
     import cv2
 
@@ -83,7 +102,8 @@ def mediapipe_observer(args, resources):
             detection = {"landmarks": landmarks_data}
             if args.mode == "hands" and index < len(result.handedness) and result.handedness[index]:
                 hand = result.handedness[index][0]
-                detection.update(handedness=hand.category_name, score=round(hand.score, 4))
+                detection.update(handedness=hand.category_name, score=round(hand.score, 4),
+                                 gesture=hand_gesture(landmarks_data))
                 if 0 in points:
                     cv2.putText(frame, hand.category_name, points[0], cv2.FONT_HERSHEY_SIMPLEX,
                                 0.45, (0, 220, 255), 1, cv2.LINE_AA)

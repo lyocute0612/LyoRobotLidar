@@ -14,5 +14,4 @@ YOLO_DETECTIONS = "/x3/yolo/detections"
 VISION = "/x3/vision"
 LANDMARK_MODES = ("hands", "face", "pose")
 VISION_MODES = ("line", "color", "qr", "kcf", *LANDMARK_MODES)
-JOY = "/x3/teleop/joy"
 JOY_VELOCITY = "/x3/teleop/joy_cmd_vel"

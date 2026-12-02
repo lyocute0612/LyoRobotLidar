@@ -17,8 +17,9 @@ class KcfObserver:
     def set_roi(self, bbox):
         self.pending = tuple(bbox)
 
-    def __call__(self, frame, _depth=None):
+    def __call__(self, frame, depth=None):
         import cv2
+        import numpy as np
 
         height, width = frame.shape[:2]
         box = None
@@ -57,16 +58,24 @@ class KcfObserver:
                 self.tracker = None
                 self.state = "lost"
 
-        center = None
+        center = distance = None
         if box is not None:
             x, y, w, h = box
             center = (x + w // 2, y + h // 2)
+            if depth is not None and depth.shape == (height, width):
+                cx, cy = center
+                rx, ry = max(1, w // 4), max(1, h // 4)
+                values = depth[cy - ry:cy + ry, cx - rx:cx + rx]
+                valid = values[np.isfinite(values) & (values > 0)]
+                if valid.size >= 5:
+                    scale = .001 if depth.dtype == np.uint16 else 1.
+                    distance = round(float(np.median(valid)) * scale, 3)
             cv2.rectangle(frame, (x, y), (x + w - 1, y + h - 1), (0, 220, 0), 2)
             cv2.circle(frame, center, 3, (255, 255, 255), -1)
         cv2.putText(frame, f"KCF: {self.state}", (8, 18), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (0, 220, 0) if box else (0, 220, 255), 1, cv2.LINE_AA)
         result = {"found": box is not None, "state": self.state, "bbox": box, "center": center,
-                  "x_error": image_offset(center[0], width) if center else None}
+                  "x_error": image_offset(center[0], width) if center else None, "distance_m": distance}
         if roi_error:
             result["roi_error"] = roi_error
         return result

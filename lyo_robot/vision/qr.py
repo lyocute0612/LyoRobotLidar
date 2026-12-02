@@ -1,4 +1,16 @@
-"""QR code recognition using OpenCV."""
+"""QR code generation and recognition using OpenCV."""
+
+
+def write_qr(value, output):
+    import cv2
+
+    if not value.strip() or len(value.encode("utf-8")) > 512:
+        raise ValueError("Nội dung QR cần từ 1 đến 512 byte.")
+    image = cv2.QRCodeEncoder_create().encode(value)
+    image = cv2.copyMakeBorder(image, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=255)
+    image = cv2.resize(image, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST)
+    if not cv2.imwrite(str(output), image):
+        raise ValueError("Không ghi được ảnh PNG.")
 
 def observe_qr(frame, detector):
     import cv2

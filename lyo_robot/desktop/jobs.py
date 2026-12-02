@@ -4,6 +4,8 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import mkdtemp
 from time import monotonic
 
 from ..microros_odometry import MICROROS_BASE
@@ -23,7 +25,8 @@ def desktop_environment(args):
 
 
 class DesktopJobs:
-    def __init__(self, work, state, domain, simulation=False, *, odom_source="rf2o", laser_mount=None):
+    def __init__(self, work, state, domain, simulation=False, *, odom_source="rf2o", laser_mount=None,
+                 drive_mode=None):
         self.work = work
         self.state = state
         self.domain = domain
@@ -31,6 +34,7 @@ class DesktopJobs:
         self.microros_odom = odom_source == "microros"
         self.base_frame = MICROROS_BASE if self.microros_odom else "laser_frame"
         self.laser_mount = laser_mount
+        self.drive_mode = drive_mode
         self.nav_domain = SIM_NAV_DOMAIN if simulation else (85 if domain != 85 else 86)
         self.llm_url = f"http://127.0.0.1:{8081 if simulation else 8080}"
         self.script = LAUNCHER_PATH
@@ -38,6 +42,8 @@ class DesktopJobs:
         self.errors = {}
         self.line_hsv = None
         self.saved_3d_map = None
+        self.orb_map = None
+        self.saved_orb_map = None
         self.log_dir = state / "jobs"
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -68,6 +74,20 @@ class DesktopJobs:
                 "rtabmap": self.command("rtabmap", "rtabmap", "--orb", "--raw-rgbd", "--database",
                                         database, *options),
             }
+        if group == "orbslam2":
+            orb = work / "lyo-orbslam2"
+            binary = orb / "build/lyo-orbslam2"
+            vocabulary = orb / "source/orb_slam2/Vocabulary/ORBvoc.txt"
+            if not binary.is_file() or not vocabulary.with_suffix(".txt.bin").is_file():
+                raise ValueError("Chưa có bộ ORB-SLAM2. Xem hướng dẫn cài trong README.")
+            maps = self.state / "maps"
+            maps.mkdir(exist_ok=True)
+            self.orb_map = Path(mkdtemp(prefix="orbslam2-", dir=maps))
+            environment = ["env", f"ROS_DOMAIN_ID={self.domain}",
+                           f"ROS_LOCALHOST_ONLY={int(self.simulation)}"]
+            return {"orbslam2": [*environment, str(binary), "--ros-args",
+                                 "-p", f"vocabulary:={vocabulary}", "-p", f"directory:={self.orb_map}"],
+                    "orb-rgbd-local": self.command("orb-rgbd-local", "rgbd-local")}
         if group == "vision":
             mp = work / "x3-vision/advanced-venv/bin/python"
             models = work / "x3-vision/models"
@@ -76,7 +96,7 @@ class DesktopJobs:
                       for mode in ("line", "color", "qr")}
             if self.line_hsv:
                 result["line"].extend(("--hsv", *map(str, self.line_hsv)))
-            result["kcf"] = self.command("kcf", "kcf", "--fps", "12", "--image-topic", RGB_PREVIEW, python=mp)
+            result["kcf"] = self.command("kcf", "kcf", "--fps", "12", python=mp)
             result.update({
                 mode: self.command(mode, mode, "--fps", "10" if mode == "hands" else "6",
                                    "--image-topic", RGB_PREVIEW, "--model", models / (name + ".task"), python=mp)
@@ -88,12 +108,12 @@ class DesktopJobs:
         if group == "navigation":
             domain = self.nav_domain
             simulation = ("--sim-motion",) if self.simulation else ()
+            bounded = ("--bounded-drive",) if self.drive_mode == "microros" and self.microros_odom else ()
             return {
                 "nav-relay": self.command("nav-relay", "nav-relay", str(domain),
                                           "--base-frame", self.base_frame, *simulation),
                 "nav2": self.command("nav2", "nav2", map_path, "--initial-pose", "0", "0", "0",
-                                     "--base-frame", self.base_frame, *simulation, domain=domain),
-                "gamepad": self.command("gamepad", "gamepad", "--no-device", domain=domain),
+                                     "--base-frame", self.base_frame, *simulation, *bounded, domain=domain),
             }
         return {"llm": self.command("llm", "llm-serve", "--binary",
                                     work / "x3-llm/runtime/build/bin/llama-server", "--weights",
@@ -168,6 +188,13 @@ class DesktopJobs:
                     signal_process_group(process, signal.SIGINT)
                     detail = f"mã thoát {status}" if status else "đã thoát ngoài dự kiến"
                     failed.setdefault(group, f"{key} · {detail}. Xem Nhật ký.")
+                elif key == "orbslam2":
+                    if status == 0 and all((self.orb_map / file).is_file() for file in ("map.pcd", "map.bt")):
+                        self.saved_orb_map = self.orb_map
+                    elif status == 0:
+                        failed.setdefault(group, "Chưa có dữ liệu ORB-SLAM2 để lưu.")
+                    else:
+                        failed.setdefault(group, f"Không lưu được bản đồ ORB-SLAM2 (mã {status}). Xem Nhật ký.")
             elif deadline is not None and monotonic() > deadline:
                 signal_process_group(process, signal.SIGKILL)
         for group, message in failed.items():

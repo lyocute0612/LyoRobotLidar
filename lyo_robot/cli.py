@@ -44,14 +44,13 @@ Examples:
   python3 rosmaster_x3.py --udp-only pose --model models/pose_landmarker_lite.task
   python3 rosmaster_x3.py llm-serve --weights /path/to/model.gguf
   python3 rosmaster_x3.py --udp-only llm "LiDAR đo được gì phía trước?"
-  python3 rosmaster_x3.py --udp-only gamepad
   python3 rosmaster_x3.py --udp-only amcl maps/test.yaml
   python3 rosmaster_x3.py --udp-only nav2 maps/test.yaml --params x3-nav2.yaml
 
 Use SLAM or AMCL for the same map frame at a given time. The default odometry
 estimates motion from LiDAR and uses laser_frame as its reference. Configure
 the chassis TF, footprint and wheel odometry before commanding the real robot.
-Gamepad commands go to /x3/teleop/joy_cmd_vel for bench testing.
+The on-screen drive preview uses /x3/teleop/joy_cmd_vel in the isolated navigation domain.
 
 Upstream packages:
   github.com/YDLIDAR/ydlidar_ros2_driver (humble)
@@ -81,7 +80,6 @@ from .mapping_3d import run_rtabmap
 from .navigation import navigation, navigation_relay
 from .ros_runtime import LAUNCHER_PATH, configure, ros, supervise
 from .simulation import SIM_DOMAIN, SIM_NAV_DOMAIN
-from .teleop import gamepad
 from .topics import DEPTH, LANDMARK_MODES, RGB, STABLE_SCAN, VISION_MODES
 from .vision.color_line import HSV_PRESETS
 from .vision.stream import vision
@@ -144,6 +142,9 @@ def arguments():
     modes.add_parser("camera", help="Start Astra and the paired compressed RGB-D bridge.")
     modes.add_parser("bridge", help="Compress and synchronize a running Astra camera.")
     modes.add_parser("rgbd-local", help="Decode paired RGB-D input for workstation mapping.")
+    qr_file = modes.add_parser("make-qr", help="Save a QR code as a PNG image.")
+    qr_file.add_argument("output", type=Path)
+    qr_file.add_argument("text")
     scans = modes.add_parser("scan-stable", help="Normalize YDLIDAR scans to a fixed angular grid.")
     scans.add_argument("--samples", type=int, choices=range(2, 2049), metavar="2..2048", default=497)
     relay = modes.add_parser("nav-relay", help="Relay LiDAR and odometry to an isolated navigation domain.")
@@ -169,6 +170,7 @@ def arguments():
         sub.add_argument("--base-frame", default="laser_frame", help="Base frame for generated bench parameters.")
         sub.add_argument("--initial-pose", type=float, nargs=3, metavar=("X", "Y", "YAW"))
         sub.add_argument("--sim-motion", action="store_true", help=argparse.SUPPRESS)
+        sub.add_argument("--bounded-drive", action="store_true", help=argparse.SUPPRESS)
     mapping = modes.add_parser("rtabmap")
     mapping.add_argument("--database", type=Path, required=True)
     mapping.add_argument("--orb", action="store_true",
@@ -204,7 +206,7 @@ def arguments():
             vision_parser.add_argument("--min-area", type=positive_number, default=0.004)
         if mode == "line":
             vision_parser.add_argument("--roi-top", type=fraction, default=0.55)
-        if mode == "color":
+        if mode in ("color", "kcf"):
             vision_parser.add_argument("--depth-topic", default=f"{DEPTH}/compressedDepth",
                                        help="Aligned depth with matching stamps and frame IDs. Use '' to disable.")
         if mode == "kcf":
@@ -228,9 +230,6 @@ def arguments():
     query.add_argument("--sample-seconds", type=positive_number, default=2.5)
     query.add_argument("--context-only", action="store_true", help="Print ROS data without calling the LLM.")
     query.add_argument("--show-context", action="store_true", help="Show the exact ROS data used in the answer.")
-    joystick = modes.add_parser("gamepad")
-    joystick.add_argument("--device", type=int, default=0)
-    joystick.add_argument("--no-device", action="store_true", help="Convert test Joy messages without SDL input.")
     args = parser.parse_args()
     if getattr(args, "laser_mount", None) and not all(map(math.isfinite, args.laser_mount)):
         parser.error("--laser-mount needs finite values")
@@ -305,6 +304,15 @@ def main():
                            args.sim_image.resolve() if args.sim_image else None,
                            odom_source=odom_source, laser_mount=args.laser_mount)
     state = configure(args)
+    if args.mode == "make-qr":
+        from .vision.qr import write_qr
+
+        try:
+            write_qr(args.text, args.output)
+        except (ValueError, AttributeError, OSError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
     if args.mode == "microros-probe":
         return probe_microros(args.port)
     if args.mode == "microros-config-sim":
@@ -360,8 +368,6 @@ def main():
             return 1
     if args.mode == "camera":
         return supervise([camera(), [sys.executable, str(LAUNCHER_PATH), "bridge"]])
-    if args.mode == "gamepad":
-        return supervise(gamepad(args, state))
     if args.mode == "lidar":
         command = lidar(args, state)
     elif args.mode == "odometry":

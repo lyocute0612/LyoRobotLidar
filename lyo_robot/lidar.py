@@ -1,8 +1,9 @@
 """Launch the YDLIDAR, normalize scans and estimate odometry from LiDAR."""
 
 import math
+from time import monotonic_ns
 
-from .ros_runtime import ros, spin, write_yaml
+from .ros_runtime import LiveSensorClock, ros, spin, write_yaml
 from .topics import STABLE_SCAN
 
 def lidar(args, state):
@@ -30,10 +31,16 @@ def odometry(args, state):
                "--ros-args", "--params-file", config, "--log-level", "error")
 
 
+def has_scan_returns(message):
+    return any(math.isfinite(value) and 0 < value and message.range_min <= value <= message.range_max
+               for value in message.ranges)
+
+
 def normalize_scan(message, samples):
     span = message.angle_max - message.angle_min
     input_count = len(message.ranges)
-    if input_count < 2 or not math.isfinite(span) or span <= 0 or message.angle_increment <= 0:
+    if (input_count < 2 or not math.isfinite(span) or span <= 0 or message.angle_increment <= 0
+            or not has_scan_returns(message)):
         return None
     # The YDLIDAR sweeps the same angles with a variable number of measurements.
     # Nearest-neighbor sampling preserves discontinuities at obstacle edges.
@@ -54,10 +61,12 @@ def stable_scan(samples):
     rclpy.init()
     node = rclpy.create_node("x3_scan_stable")
     publisher = node.create_publisher(LaserScan, STABLE_SCAN, 5)
+    clock = LiveSensorClock()
 
     def receive(message):
         adjusted = normalize_scan(message, samples)
-        if adjusted is not None:
+        if adjusted is not None and clock.align(adjusted.header, node.get_clock().now().nanoseconds,
+                                                monotonic_ns()):
             publisher.publish(adjusted)
 
     node.create_subscription(LaserScan, "/scan", receive, qos_profile_sensor_data)

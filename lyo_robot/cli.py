@@ -72,12 +72,15 @@ import tempfile
 from .camera import bridge, camera, local_rgbd
 from .desktop import DESKTOP_NAME
 from .desktop.jobs import desktop_environment
+from .drive import DRIVE_MODES, probe_board, run_board
+from .microros import check_microros, probe_microros
 from .lidar import lidar, odometry, stable_scan
 from .llm import LLM_MODEL, llm
 from .mapping_2d import archive_live_map, save_live_scan, save_map_command, slam
 from .mapping_3d import run_rtabmap
 from .navigation import navigation, navigation_relay
 from .ros_runtime import LAUNCHER_PATH, configure, ros, supervise
+from .simulation import SIM_DOMAIN, SIM_NAV_DOMAIN
 from .teleop import gamepad
 from .topics import DEPTH, LANDMARK_MODES, RGB, STABLE_SCAN, VISION_MODES
 from .vision.color_line import HSV_PRESETS
@@ -103,12 +106,39 @@ def arguments():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--domain", type=int, default=int(os.environ.get("ROS_DOMAIN_ID", "20")))
     parser.add_argument("--udp-only", action="store_true", help="Use UDP-only Fast DDS on the workstation.")
+    parser.add_argument("--local-only", action="store_true", help="Keep ROS traffic on this computer.")
     default_state = Path(tempfile.gettempdir()) / f"rosmaster-x3-{os.getuid()}"
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("X3_STATE_DIR", default_state)))
     modes = parser.add_subparsers(dest="mode", required=True)
     app = modes.add_parser("app", help=f"Open the {DESKTOP_NAME} Ubuntu application.")
     app.add_argument("--work-dir", type=Path, default=LAUNCHER_PATH.parent.parent / "work")
+    app.add_argument("--drive-mode", choices=DRIVE_MODES, help="Enable the corresponding manual-drive controls.")
+    app.add_argument("--simulate-world", action="store_true", help="Open a local Lyo simulation with virtual sensors.")
+    app.add_argument("--sim-image", type=Path, help="Optional vision test image for the simulated camera.")
+    app.add_argument("--odom-source", choices=("rf2o", "microros"),
+                     help="Use LiDAR odometry or the MicroROS board (LYO_ODOM_SOURCE).")
+    app.add_argument("--laser-mount", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"),
+                     help="Measured LiDAR pose from base_footprint in meters and radians (MicroROS).")
     app.add_argument("--loaded", action="store_true", help=argparse.SUPPRESS)
+    board = modes.add_parser("drive-board", help="Run the simulated or serial-connected Yahboom endpoint.")
+    backend = board.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--simulate", action="store_true", help="Simulate motor and encoder feedback without a port.")
+    backend.add_argument("--port", type=Path, help="Explicit serial device for the Yahboom X3 board.")
+    backend.add_argument("--microros", action="store_true", help="Use the ESP32 board's ROS interface.")
+    board.add_argument("--namespace", default="", help="Optional ROS namespace of the ESP32 board.")
+    board.add_argument("--probe", action="store_true", help="Read the firmware version without sending motion.")
+    board.add_argument("--world", action="store_true", help=argparse.SUPPRESS)
+    board.add_argument("--sim-image", type=Path, help=argparse.SUPPRESS)
+    probe = modes.add_parser("microros-probe", help="Read an ESP32 MicroROS board firmware version over USB.")
+    probe.add_argument("--port", required=True, type=Path)
+    check = modes.add_parser("microros-check", help="Check the ESP32 MicroROS board's ROS interfaces and telemetry.")
+    check.add_argument("--seconds", type=positive_number, default=8)
+    check.add_argument("--namespace", default="")
+    board_odom = modes.add_parser("microros-odom", help="Convert live MicroROS odometry to /odom on this computer.")
+    board_odom.add_argument("--namespace", default="")
+    board_odom.add_argument("--laser-mount", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"))
+    modes.add_parser("microros-config-sim", help="Open a virtual USB configuration port for the reference script.")
+    modes.add_parser("sim-model", help="Publish the approximated URDF in the local simulation.")
     modes.add_parser("status", help="List visible ROS topics and their message types.")
     modes.add_parser("lidar").add_argument("--port", default="/dev/lidar")
     modes.add_parser("camera", help="Start Astra and the paired compressed RGB-D bridge.")
@@ -119,6 +149,8 @@ def arguments():
     relay = modes.add_parser("nav-relay", help="Relay LiDAR and odometry to an isolated navigation domain.")
     relay.add_argument("destination_domain", type=int)
     relay.add_argument("--scan-topic", default=STABLE_SCAN)
+    relay.add_argument("--base-frame", default="laser_frame")
+    relay.add_argument("--sim-motion", action="store_true", help=argparse.SUPPRESS)
     for mode in ("odometry", "slam"):
         sub = modes.add_parser(mode)
         sub.add_argument("--base-frame", default="laser_frame")
@@ -136,6 +168,7 @@ def arguments():
         sub.add_argument("--params", type=Path, help="Use the supplied X3 parameters verbatim.")
         sub.add_argument("--base-frame", default="laser_frame", help="Base frame for generated bench parameters.")
         sub.add_argument("--initial-pose", type=float, nargs=3, metavar=("X", "Y", "YAW"))
+        sub.add_argument("--sim-motion", action="store_true", help=argparse.SUPPRESS)
     mapping = modes.add_parser("rtabmap")
     mapping.add_argument("--database", type=Path, required=True)
     mapping.add_argument("--orb", action="store_true",
@@ -199,6 +232,32 @@ def arguments():
     joystick.add_argument("--device", type=int, default=0)
     joystick.add_argument("--no-device", action="store_true", help="Convert test Joy messages without SDL input.")
     args = parser.parse_args()
+    if getattr(args, "laser_mount", None) and not all(map(math.isfinite, args.laser_mount)):
+        parser.error("--laser-mount needs finite values")
+    if args.mode == "app":
+        if args.simulate_world and args.drive_mode not in (None, "sim"):
+            parser.error("--simulate-world uses simulated drive only")
+        if args.sim_image and not args.simulate_world:
+            parser.error("--sim-image requires --simulate-world")
+        if args.simulate_world and (args.odom_source or args.laser_mount):
+            parser.error("The simulated world supplies its own odometry and LiDAR mount")
+    if args.mode == "drive-board" and (args.world or args.sim_image):
+        if not (args.world and args.simulate and args.local_only and args.domain == SIM_DOMAIN):
+            parser.error("The simulated world requires a local simulated board")
+    if args.mode == "drive-board" and args.probe and not args.port:
+        parser.error("--probe requires an explicit serial --port")
+    if args.mode == "drive-board" and args.namespace and not args.microros:
+        parser.error("--namespace is for the MicroROS board")
+    if args.mode == "sim-model" and not (args.local_only and args.domain == SIM_DOMAIN):
+        parser.error("The simulated robot model requires the local simulation domain")
+    if getattr(args, "sim_image", None) and not args.sim_image.is_file():
+        parser.error("--sim-image requires an existing image file")
+    if getattr(args, "sim_motion", False):
+        allowed = ((args.mode == "nav-relay" and args.domain == SIM_DOMAIN
+                    and args.destination_domain == SIM_NAV_DOMAIN)
+                   or (args.mode in ("nav2", "amcl") and args.domain == SIM_NAV_DOMAIN))
+        if not (args.local_only and allowed):
+            parser.error("Simulated navigation is available only in the local simulation domains")
     if args.mode == "slam":
         if bool(args.posegraph) != bool(args.start_pose):
             parser.error("slam requires --posegraph and --start-pose together")
@@ -230,13 +289,40 @@ def main():
     args = arguments()
     if args.mode == "app":
         work = desktop_environment(args)
-        args.state_dir = work / "x3-control"
+        odom_source = "rf2o" if args.simulate_world else (
+            args.odom_source or os.environ.get("LYO_ODOM_SOURCE", "rf2o"))
+        if odom_source not in ("rf2o", "microros") or (args.laser_mount and odom_source != "microros"):
+            print("Set the odometry source to rf2o or microros. --laser-mount requires microros.", file=sys.stderr)
+            return 1
+        if args.simulate_world:
+            args.domain, args.drive_mode, args.local_only = SIM_DOMAIN, "sim", True
+        args.state_dir = work / ("x3-simulation" if args.simulate_world else "x3-control")
         args.udp_only = True
         state = configure(args)
         from .desktop.window import desktop_app
 
-        return desktop_app(work, state, args.domain)
+        return desktop_app(work, state, args.domain, args.drive_mode, args.simulate_world,
+                           args.sim_image.resolve() if args.sim_image else None,
+                           odom_source=odom_source, laser_mount=args.laser_mount)
     state = configure(args)
+    if args.mode == "microros-probe":
+        return probe_microros(args.port)
+    if args.mode == "microros-config-sim":
+        from .microros_config_sim import run_config_sim
+
+        return run_config_sim()
+    if args.mode == "microros-check":
+        return check_microros(args.seconds, args.namespace)
+    if args.mode == "microros-odom":
+        from .microros_odometry import run_microros_odom
+
+        return run_microros_odom(args)
+    if args.mode == "sim-model":
+        from .sim_model import run_sim_model
+
+        return run_sim_model(state)
+    if args.mode == "drive-board":
+        return probe_board(args.port) if args.probe else run_board(args)
     if args.mode in ("archive-map", "save-scan"):
         try:
             print(archive_live_map(args.directory) if args.mode == "archive-map" else save_live_scan(args.path))

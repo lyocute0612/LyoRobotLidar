@@ -93,12 +93,18 @@ class LayoutMixin:
         mark = styled(Gtk.Image.new_from_icon_name("find-location-symbolic", Gtk.IconSize.MENU), "lyo-mark")
         mark.set_valign(Gtk.Align.CENTER)
         brand.pack_start(mark, False, False, 0)
-        brand.pack_start(styled(Gtk.Label(label=DESKTOP_NAME), "lyo-brand"), False, False, 0)
+        title = f"{DESKTOP_NAME} · Giả lập" if self.runtime.simulation else DESKTOP_NAME
+        brand.pack_start(styled(Gtk.Label(label=title), "lyo-brand"), False, False, 0)
         header.pack_start(brand)
         header.set_custom_title(Gtk.Box())
         header.pack_end(self.build_sensor_status())
+        if not self.runtime.simulation:
+            header.pack_end(self.button("Giả lập", self.open_simulation))
+            header.pack_end(self.pi_link.button)
+        else:
+            header.pack_end(self.button("Bo MicroROS", lambda _: self.board_panel.open(self)))
         self.set_titlebar(header)
-        self.set_title(DESKTOP_NAME)
+        self.set_title(title)
 
     def build_navigation(self):
         rail = styled(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "lyo-rail")
@@ -164,6 +170,9 @@ class LayoutMixin:
         self.update_sensor_status(self.orbbec_status, "Orbbec", False)
         sensors.pack_start(self.lidar_status, False, False, 0)
         sensors.pack_start(self.orbbec_status, False, False, 0)
+        if self.runtime.microros_odom:
+            self.odom_status = styled(Gtk.Label(label="Odom · chờ bo"), "lyo-sensor", "waiting")
+            sensors.pack_start(self.odom_status, False, False, 0)
         self.retry_lidar = self.button("Thử lại LiDAR", self.retry_inputs)
         self.retry_lidar.set_no_show_all(True)
         sensors.pack_start(self.retry_lidar, False, False, 0)
@@ -286,6 +295,10 @@ class LayoutMixin:
         command(self.live_3d, "map3d")
 
         command(self.rows["navigation"][1], "plan", "drive")
+        if self.runtime.simulation:
+            self.sim_go = self.button("Chạy tới đích giả lập", self.run_sim_navigation)
+            self.sim_go.set_sensitive(False)
+            command(self.sim_go, "plan")
         command(self.button("Chọn bản đồ Nav2", self.select_map), "plan")
         self.amcl_place = self.button("Đặt vị trí AMCL", self.select_amcl_pose)
         command(self.amcl_place, "plan")
@@ -411,6 +424,7 @@ class LayoutMixin:
         self.update_map_details()
 
     def update_sensor_status(self, item, name, ready):
-        item.set_text(f"{name} · {'có dữ liệu' if ready else 'chờ Pi'}")
+        waiting = "chờ giả lập" if self.runtime.simulation else "chờ Pi"
+        item.set_text(f"{name} · {'có dữ liệu' if ready else waiting}")
         set_class(item, "online", ready)
         set_class(item, "waiting", not ready)

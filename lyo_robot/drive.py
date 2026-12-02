@@ -1,0 +1,267 @@
+"""Manual-drive lease, encoder feedback and Pi-side watchdog."""
+
+import json
+import math
+import re
+import signal
+import sys
+from time import monotonic
+from uuid import uuid4
+
+from .yahboom import STOP, SimulatedYahboom, YahboomBoard
+
+DRIVE_MODES = ("sim", "hardware", "microros")
+COMMAND_TIMEOUT = 0.25
+ENCODER_TIMEOUT = 0.40
+DRIVE_PERIOD = 0.05
+MAX_LINEAR = 0.12
+MAX_ROTATION = 0.35
+
+TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def drive_topic(mode, name):
+    if mode not in DRIVE_MODES:
+        raise ValueError("Invalid drive mode.")
+    return f"/x3/drive/{mode}/{name}"
+
+
+def decode(text):
+    if len(text) <= 600:
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            return {}
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def token(value):
+    return isinstance(value, str) and TOKEN.fullmatch(value) is not None
+
+
+def command_qos():
+    from rclpy.duration import Duration
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                      lifespan=Duration(seconds=COMMAND_TIMEOUT))
+
+def bounded_velocity(axes):
+    x, y, turn = axes
+    scale = MAX_LINEAR / max(MAX_LINEAR, math.hypot(x, y))
+    return x * scale, y * scale, max(-MAX_ROTATION, min(MAX_ROTATION, turn))
+
+
+class DriveSession:
+    def __init__(self):
+        self.encoder_at = None
+        self.command_at = None
+        self.ready = False
+        self.revoke("waiting_for_encoders")
+
+    def revoke(self, reason):
+        self.lease = uuid4().hex
+        self.owner = ""
+        self.sequence = -1
+        self.command_at = None
+        self.velocity = STOP
+        self.reason = reason
+
+    def advance(self, now, feedback):
+        if feedback:
+            self.encoder_at = now
+        ready = self.encoder_at is not None and now - self.encoder_at < ENCODER_TIMEOUT
+        if self.ready and not ready:
+            self.revoke("encoder_timeout")
+        elif self.command_at is not None and now - self.command_at >= COMMAND_TIMEOUT:
+            self.revoke("command_timeout")
+        self.ready = ready
+
+    def accept(self, command, now):
+        sender, seq = command.get("owner"), command.get("seq")
+        if (not self.ready or command.get("lease") != self.lease or not token(sender)
+                or self.owner not in ("", sender) or type(seq) is not int or not self.sequence < seq < 2**53):
+            return
+        if command.get("active") is False and self.owner == sender:
+            self.revoke("released")
+            return
+        axes = command.get("velocity")
+        if (command.get("active") is not True or not isinstance(axes, list) or len(axes) != 3
+                or any(type(axis) not in (int, float) or not -10 <= axis <= 10 for axis in axes)):
+            if self.owner == sender:
+                self.revoke("invalid_command")
+            return
+        if not self.owner and any(axes):
+            return
+        self.velocity = bounded_velocity(axes)
+        self.owner, self.sequence, self.command_at = sender, seq, now
+        self.reason = "active"
+
+    def status(self):
+        return {"ready": self.ready, "lease": self.lease, "owner": self.owner,
+                "moving": self.velocity != STOP, "reason": self.reason}
+
+
+def probe_board(port):
+    try:
+        board = YahboomBoard(str(port), probe_only=True)
+        board.close()
+    except (ImportError, OSError) as exc:
+        print(f"Cannot identify Yahboom controller: {exc}", file=sys.stderr)
+        return 1
+    print("Yahboom firmware " + ".".join(map(str, board.firmware)))
+    return 0
+
+
+def run_board(args):
+    import rclpy
+    from geometry_msgs.msg import Twist
+    from rclpy.clock import Clock, ClockType
+    from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.signals import SignalHandlerOptions
+    from std_msgs.msg import Int64MultiArray, String
+
+    micro_backend = getattr(args, "microros", False)
+    mode = "sim" if args.simulate else "microros" if micro_backend else "hardware"
+    world = getattr(args, "world", False)
+    try:
+        if world:
+            from .simulation import SimulatedRoom, SimulationSensors
+
+            board = SimulatedRoom()
+        elif not micro_backend:
+            board = SimulatedYahboom() if args.simulate else YahboomBoard(str(args.port))
+        else:
+            board = None
+    except (ImportError, OSError) as exc:
+        print(f"Cannot open Yahboom controller: {exc}", file=sys.stderr)
+        return 1
+
+    controller = DriveSession()
+    pending = None
+    node = microros_node = None
+    stopped = False
+    original_signals = {}
+
+    def request_stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        if micro_backend:
+            # Keep the context alive long enough to deliver the final zero Twist.
+            rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+            original_signals = {sig: signal.signal(sig, request_stop)
+                                for sig in (signal.SIGINT, signal.SIGTERM)}
+        else:
+            rclpy.init()
+        node = rclpy.create_node(f"lyo_yahboom_{mode}")
+        if micro_backend:
+            from .microros import MicroRosDrive
+
+            board = MicroRosDrive(node, args.namespace)
+        status = node.create_publisher(String, drive_topic(mode, "status"), qos_profile_sensor_data)
+        encoders = node.create_publisher(Int64MultiArray, drive_topic(mode, "encoders"), qos_profile_sensor_data)
+        microros = sensors = None
+        if world:
+            from .microros import BOARD_NODE
+            from .microros_sim import MicroRosSimulation
+
+            microros_node = rclpy.create_node(BOARD_NODE, enable_rosout=False, start_parameter_services=False)
+            microros = MicroRosSimulation(microros_node, board)
+            sensors = SimulationSensors(node, board, args.sim_image, microros)
+        assisted = {}
+
+        def receive_sim_velocity(message, source):
+            axes = (message.linear.x, message.linear.y, message.angular.z)
+            if all(math.isfinite(axis) for axis in axes):
+                assisted[source] = bounded_velocity(axes), monotonic()
+
+        if sensors:
+            for source in ("joy_velocity", "nav_velocity"):
+                node.create_subscription(Twist, drive_topic("sim", source),
+                                         lambda msg, key=source: receive_sim_velocity(msg, key), command_qos())
+
+        def receive(message):
+            nonlocal pending
+            pending = message.data, monotonic()
+
+        def update():
+            nonlocal pending
+            counts = None if micro_backend else board.read_encoders()
+            now = monotonic()
+            was_manual = bool(controller.owner)
+            feedback = counts is not None
+            if micro_backend:
+                feedback = board.consume_feedback()
+                if controller.ready and not board.check_graph():
+                    controller.encoder_at = None
+            if microros and not microros.available:
+                counts = None
+                feedback = False
+                if controller.ready:
+                    controller.encoder_at = None
+            controller.advance(now, feedback)
+            if pending is not None:
+                text, arrived = pending
+                pending = None
+                if now - arrived < COMMAND_TIMEOUT:
+                    controller.accept(decode(text), arrived)
+            velocity = controller.velocity
+            state = controller.status()
+            if microros:
+                available = microros.available
+                if not available or was_manual or controller.owner:
+                    assisted.clear()
+                    microros.command_time = -math.inf
+                else:
+                    if now - microros.command_time < COMMAND_TIMEOUT:
+                        velocity = microros.command
+                    for source in ("joy_velocity", "nav_velocity"):
+                        candidate, timestamp = assisted.get(source, (STOP, -math.inf))
+                        if now - timestamp < COMMAND_TIMEOUT:
+                            velocity = candidate
+                            break
+                state["moving"] = velocity != STOP
+                state["blocked"] = board.blocked
+                sensors.publish()
+            if micro_backend:
+                board.set_velocity(velocity, controller.ready and bool(controller.owner))
+            else:
+                board.set_velocity(velocity)
+            if counts is not None:
+                encoders.publish(Int64MultiArray(data=list(counts)))
+            status.publish(String(data=json.dumps(state)))
+
+        node.create_subscription(String, drive_topic(mode, "command"), receive, command_qos())
+        node.create_timer(DRIVE_PERIOD, update, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        if microros_node is not None:
+            executor.add_node(microros_node)
+        try:
+            while not stopped and rclpy.ok():
+                executor.spin_once(timeout_sec=.1)
+        finally:
+            executor.shutdown()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except (OSError, ValueError) as exc:
+        print(f"Yahboom link stopped: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            if board is not None:
+                board.close()
+        except OSError as exc:
+            print(f"Cannot send zero to Yahboom: {exc}", file=sys.stderr)
+        for current in (microros_node, node):
+            if current is not None:
+                current.destroy_node()
+        rclpy.try_shutdown()
+        for sig, handler in original_signals.items():
+            signal.signal(sig, handler)
+    return 0

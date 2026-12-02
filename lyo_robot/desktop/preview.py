@@ -76,7 +76,7 @@ class PreviewMixin:
     def change_view(self, mode):
         if not mode or mode == self.mode:
             return
-        self.release_joy()
+        self.stop_manual_drive()
         self.mode = mode
         self.line_calibrating = False
         self.line_sample = None

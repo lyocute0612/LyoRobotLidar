@@ -1,0 +1,12 @@
+[Unit]
+Description=Lyo MicroROS serial Agent
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=40
+ExecStart=/usr/local/libexec/lyo-microros-autostart
+
+[Install]
+WantedBy=multi-user.target

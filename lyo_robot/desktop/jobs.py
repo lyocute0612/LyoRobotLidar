@@ -6,7 +6,9 @@ import subprocess
 import sys
 from time import monotonic
 
+from ..microros_odometry import MICROROS_BASE
 from ..ros_runtime import LAUNCHER_PATH, signal_process_group
+from ..simulation import SIM_NAV_DOMAIN
 from ..topics import RGB_PREVIEW, STABLE_SCAN
 from . import DESKTOP_NAME
 
@@ -21,11 +23,16 @@ def desktop_environment(args):
 
 
 class DesktopJobs:
-    def __init__(self, work, state, domain):
+    def __init__(self, work, state, domain, simulation=False, *, odom_source="rf2o", laser_mount=None):
         self.work = work
         self.state = state
         self.domain = domain
-        self.nav_domain = 85 if domain != 85 else 86
+        self.simulation = simulation
+        self.microros_odom = odom_source == "microros"
+        self.base_frame = MICROROS_BASE if self.microros_odom else "laser_frame"
+        self.laser_mount = laser_mount
+        self.nav_domain = SIM_NAV_DOMAIN if simulation else (85 if domain != 85 else 86)
+        self.llm_url = f"http://127.0.0.1:{8081 if simulation else 8080}"
         self.script = LAUNCHER_PATH
         self.jobs = {}
         self.errors = {}
@@ -36,18 +43,23 @@ class DesktopJobs:
 
     def command(self, key, mode, *options, python=sys.executable, domain=None):
         domain = self.domain if domain is None else domain
-        return [str(python), str(self.script), "--udp-only", "--domain", str(domain), "--state-dir",
+        local = ["--local-only"] if self.simulation else []
+        return [str(python), str(self.script), "--udp-only", *local, "--domain", str(domain), "--state-dir",
                 str(self.state / key), mode, *map(str, options)]
 
     def specs(self, group, map_path):
         work = self.work
         if group == "lidar":
-            return {
-                "scan": self.command("scan", "scan-stable"),
-                "odometry": self.command("odometry", "odometry", "--scan-topic", STABLE_SCAN),
-            }
+            jobs = {"scan": self.command("scan", "scan-stable")}
+            if not self.microros_odom:
+                jobs["odometry"] = self.command("odometry", "odometry", "--scan-topic", STABLE_SCAN)
+            return jobs
+        if group == "board-odom":
+            mount = ("--laser-mount", *self.laser_mount) if self.laser_mount else ()
+            return {"board-odom": self.command("board-odom", "microros-odom", *mount)}
         if group == "mapping2d":
-            return {"slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN)}
+            return {"slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN,
+                                         "--base-frame", self.base_frame)}
         if group == "mapping3d":
             database = self.saved_3d_map or self.state / "maps/lyo-3d.db"
             options = ("--localization",) if self.saved_3d_map else ()
@@ -75,14 +87,26 @@ class DesktopJobs:
             return result
         if group == "navigation":
             domain = self.nav_domain
+            simulation = ("--sim-motion",) if self.simulation else ()
             return {
-                "nav-relay": self.command("nav-relay", "nav-relay", str(domain)),
-                "nav2": self.command("nav2", "nav2", map_path, "--initial-pose", "0", "0", "0", domain=domain),
+                "nav-relay": self.command("nav-relay", "nav-relay", str(domain),
+                                          "--base-frame", self.base_frame, *simulation),
+                "nav2": self.command("nav2", "nav2", map_path, "--initial-pose", "0", "0", "0",
+                                     "--base-frame", self.base_frame, *simulation, domain=domain),
                 "gamepad": self.command("gamepad", "gamepad", "--no-device", domain=domain),
             }
         return {"llm": self.command("llm", "llm-serve", "--binary",
                                     work / "x3-llm/runtime/build/bin/llama-server", "--weights",
-                                    work / "x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf")}
+                                    work / "x3-llm/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                                    "--port", self.llm_url.rsplit(":", 1)[-1])}
+
+    def start_simulation(self, image):
+        fixture = ("--sim-image", image) if image else ()
+        return self.start_commands("simulation", {
+            "sim-board": self.command("sim-board", "drive-board", "--simulate", "--world", *fixture),
+            "sim-camera": self.command("sim-camera", "bridge"),
+            "sim-model": self.command("sim-model", "sim-model"),
+        })
 
     def start(self, group, map_path):
         return self.start_commands(group, self.specs(group, map_path))

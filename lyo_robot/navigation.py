@@ -14,6 +14,25 @@ def navigation(args, state):
             config[name]["ros__parameters"]["robot_base_frame"] = args.base_frame
         for name in ("local_costmap", "global_costmap"):
             config[name][name]["ros__parameters"]["robot_base_frame"] = args.base_frame
+        if getattr(args, "sim_motion", False):
+            from .drive import MAX_LINEAR, MAX_ROTATION
+            from .simulation import ROBOT_RADIUS
+
+            amcl.update(update_min_a=.10, update_min_d=.06)
+            controller = config["controller_server"]["ros__parameters"]
+            controller["min_y_velocity_threshold"] = .001
+            controller["progress_checker"]["required_movement_radius"] = .12
+            controller["general_goal_checker"]["xy_goal_tolerance"] = .17
+            controller["FollowPath"].update(max_vel_x=MAX_LINEAR, min_vel_y=-.08, max_vel_y=.08,
+                                            max_speed_xy=MAX_LINEAR, max_vel_theta=MAX_ROTATION,
+                                            xy_goal_tolerance=.14, trans_stopped_velocity=.02, vy_samples=9)
+            for name in ("local_costmap", "global_costmap"):
+                config[name][name]["ros__parameters"]["robot_radius"] = ROBOT_RADIUS
+            config["velocity_smoother"]["ros__parameters"].update(
+                max_velocity=[MAX_LINEAR, .08, MAX_ROTATION],
+                min_velocity=[-MAX_LINEAR, -.08, -MAX_ROTATION],
+                velocity_timeout=.25,
+            )
         if args.initial_pose:
             x, y, yaw = args.initial_pose
             amcl.update(set_initial_pose=True, initial_pose={"x": x, "y": y, "z": 0.0, "yaw": yaw})
@@ -28,7 +47,7 @@ def navigation_relay(args):
     from nav_msgs.msg import Odometry
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
     from sensor_msgs.msg import LaserScan
     from tf2_msgs.msg import TFMessage
 
@@ -42,23 +61,56 @@ def navigation_relay(args):
     scan_pub = target.create_publisher(LaserScan, "/scan", 8)
     odom_pub = target.create_publisher(Odometry, "/odom", 8)
     tf_pub = target.create_publisher(TFMessage, "/tf", 10)
+    base = args.base_frame
 
     def forward_tf(message):
         transforms = [t for t in message.transforms
-                      if (t.header.frame_id, t.child_frame_id) == ("odom", "laser_frame")]
+                      if (t.header.frame_id, t.child_frame_id) == ("odom", base)]
         if transforms:
             tf_pub.publish(TFMessage(transforms=transforms))
+
+    if base != "laser_frame":
+        static_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        mount_pub = target.create_publisher(TFMessage, "/tf_static", static_qos)
+
+        def forward_mount(message):
+            transforms = [t for t in message.transforms
+                          if (t.header.frame_id, t.child_frame_id) == (base, "laser_frame")]
+            if transforms:
+                mount_pub.publish(TFMessage(transforms=transforms))
+
+        source.create_subscription(TFMessage, "/tf_static", forward_mount, static_qos)
 
     source.create_subscription(LaserScan, args.scan_topic, scan_pub.publish, qos_profile_sensor_data)
     source.create_subscription(Odometry, "/odom", odom_pub.publish, qos_profile_sensor_data)
     source.create_subscription(TFMessage, "/tf", forward_tf, qos_profile_sensor_data)
     executor = SingleThreadedExecutor(context=source_context)
+    motion_executor = None
+    if getattr(args, "sim_motion", False):
+        from geometry_msgs.msg import Twist
+
+        from .drive import command_qos, drive_topic
+        from .topics import JOY_VELOCITY
+
+        for origin, key in (("/cmd_vel", "nav_velocity"), (JOY_VELOCITY, "joy_velocity")):
+            publisher = source.create_publisher(Twist, drive_topic("sim", key), command_qos())
+            target.create_subscription(Twist, origin, publisher.publish, qos_profile_sensor_data)
+        motion_executor = SingleThreadedExecutor(context=target_context)
+        motion_executor.add_node(target)
     try:
-        rclpy.spin(source, executor=executor)
+        if motion_executor is None:
+            rclpy.spin(source, executor=executor)
+        else:
+            executor.add_node(source)
+            while source_context.ok() and target_context.ok():
+                executor.spin_once(timeout_sec=.025)
+                motion_executor.spin_once(timeout_sec=0)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         executor.shutdown()
+        if motion_executor is not None:
+            motion_executor.shutdown()
         source.destroy_node()
         target.destroy_node()
         source_context.try_shutdown()

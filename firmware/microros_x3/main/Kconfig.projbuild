@@ -1,0 +1,65 @@
+menu "LyoRobotLidar"
+
+config LYO_ROS_DOMAIN
+    int "ROS domain"
+    range 0 100
+    default 20
+
+config LYO_UART_BAUD
+    int "micro-ROS UART baud rate"
+    range 115200 1500000
+    default 921600
+
+config LYO_ENCODER_TICKS
+    int "Quadrature counts per wheel revolution"
+    range 100 10000
+    default 1320
+
+config LYO_WHEEL_DIAMETER_MM
+    int "Wheel diameter (mm)"
+    range 20 150
+    default 80
+
+config LYO_TURN_RADIUS_MM
+    int "Mecanum effective turning radius (mm)"
+    range 50 400
+    default 180
+    help
+        For mecanum use the distance from the axle centre to the wheel plus
+        the distance from the centreline to that wheel in plan view.
+
+config LYO_MECANUM
+    bool "Enable mecanum motion (including lateral movement)"
+    default y
+
+choice LYO_WIRING
+    prompt "Motor connector order (M1, M2, M3, M4)"
+    default LYO_WIRING_FACTORY
+
+config LYO_WIRING_FACTORY
+    bool "Yahboom: front-left, rear-left, front-right, rear-right"
+
+config LYO_WIRING_ORIGINAL
+    bool "Original Lyo: rear-left, rear-right, front-left, front-right"
+
+endchoice
+
+config LYO_REVERSE_FL
+    bool "Invert front-left PWM and encoder"
+    default y if LYO_WIRING_ORIGINAL
+    default n
+
+config LYO_REVERSE_RL
+    bool "Invert rear-left PWM and encoder"
+    default n
+
+config LYO_REVERSE_FR
+    bool "Invert front-right PWM and encoder"
+    default n
+
+config LYO_REVERSE_RR
+    bool "Invert rear-right PWM and encoder"
+    default y if LYO_WIRING_ORIGINAL
+    default n
+
+endmenu

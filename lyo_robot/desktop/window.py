@@ -1,7 +1,9 @@
 """GTK window, ROS subscriptions, status and app lifecycle."""
 
 import json
+import os
 import subprocess
+import sys
 from threading import Thread
 from time import monotonic
 from urllib.request import ProxyHandler, build_opener
@@ -22,27 +24,34 @@ from std_msgs.msg import Float32MultiArray, Int32MultiArray, String
 from std_srvs.srv import Empty
 
 from ..camera import FrameRate
+from ..lidar import has_scan_returns
 from ..mapping_2d import latest_scan_checkpoint
 from ..ros_runtime import LAUNCHER_PATH
+from ..simulation import write_room_map
 from ..topics import CAMERA_RATES, JOY, JOY_VELOCITY, RGB, VISION, YOLO_DETECTIONS
 from . import AI_VIEWS, DESKTOP_GROUPS, DESKTOP_ID, DESKTOP_NAME, DESKTOP_VIEWS, MAP_VIEWS
+from .drive import DriveLink
 from .jobs import DesktopJobs
 from .layout import GROUP_CONTROLS, LayoutMixin, set_class
 from .maps import MapFilesMixin
+from .microros import BoardPanel
 from .navigation import NavigationMixin
+from .pi_link import PiLink
 from .preview import PreviewMixin
 from .toolkit import Gdk, GLib, Gtk
 from .vision import VisionMixin
 
 
 class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, VisionMixin, Gtk.ApplicationWindow):
-    def __init__(self, application, work, state, domain):
-        super().__init__(application=application, title=DESKTOP_NAME)
+    def __init__(self, application, work, state, domain, drive_mode=None, simulation=False, sim_image=None,
+                 *, odom_source="rf2o", laser_mount=None):
+        super().__init__(application=application, title=f"{DESKTOP_NAME} · Giả lập" if simulation else DESKTOP_NAME)
         self.set_default_size(1160, 760)
         self.state = state
-        self.runtime = DesktopJobs(work, state, domain)
+        self.runtime = DesktopJobs(work, state, domain, simulation, odom_source=odom_source, laser_mount=laser_mount)
         self.prepare_vision()
-        self.map_path = LAUNCHER_PATH.with_name("x3-slam-test.yaml")
+        self.map_path = write_room_map(state) if simulation else LAUNCHER_PATH.with_name("x3-slam-test.yaml")
+        self.sim_image = sim_image
         self.archive_dir = state / "maps" / "luu-tru"
         self.checkpoint_dir = state / "maps" / "tu-dong"
         self.checkpoint_map = latest_scan_checkpoint(self.checkpoint_dir)
@@ -100,8 +109,12 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         rclpy.init(context=self.source_context, domain_id=domain)
         rclpy.init(context=self.nav_context, domain_id=self.runtime.nav_domain)
         self.node = rclpy.create_node("lyo_desktop", context=self.source_context)
+        self.drive_link = DriveLink(self.node, drive_mode) if drive_mode else None
+        self.board_panel = BoardPanel(self.node) if simulation else None
         self.nav_node = rclpy.create_node("lyo_desktop_nav", context=self.nav_context)
         self.planner = ActionClient(self.nav_node, ComputePathToPose, "/compute_path_to_pose")
+        if simulation:
+            self.prepare_sim_navigation()
         self.planner_lifecycle = self.nav_node.create_client(GetState, "/planner_server/get_state")
         self.planner_probe = None
         self.planner_probe_at = self.planner_active_until = 0.0
@@ -117,11 +130,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.roi = self.node.create_publisher(Int32MultiArray, f"{VISION}/kcf/roi", 3)
         self.publish_3d = self.node.create_client(PublishMap, "/x3_rgbd/rtabmap/publish_map")
         self.map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        for msg, topic, key, qos in (
-            (LaserScan, "/scan", "lidar", qos_profile_sensor_data),
-            (Odometry, "/odom", "odom", qos_profile_sensor_data),
-        ):
-            self.node.create_subscription(msg, topic, lambda _, k=key: self.mark(k), qos)
+        self.node.create_subscription(LaserScan, "/scan", self.observe_lidar, qos_profile_sensor_data)
+        self.node.create_subscription(Odometry, "/odom", self.observe_odometry, qos_profile_sensor_data)
         self.node.create_subscription(CompressedImage, f"{RGB}/compressed", self.receive_color,
                                       self.preview_qos)
         self.node.create_subscription(Float32MultiArray, CAMERA_RATES, self.receive_camera_rates, self.preview_qos)
@@ -140,15 +150,28 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             topic = YOLO_DETECTIONS if key == "yolo" else f"{VISION}/{key}"
             self.node.create_subscription(String, topic, lambda msg, k=key: self.observation(k, msg),
                                           qos_profile_sensor_data)
+        self.pi_link = PiLink(self) if not simulation else None
         self.build()
         self.change_view("camera")
+        if simulation:
+            self.runtime.start_simulation(sim_image)
+        elif self.runtime.microros_odom:
+            self.runtime.start("board-odom", None)
         self.tick_source = GLib.timeout_add(18, self.tick)
         self.connect("delete-event", self.close_requested)
         self.connect("destroy", self.release_ros)
-        self.connect("focus-out-event", lambda *_: self.release_joy())
+        self.connect("focus-out-event", lambda *_: self.stop_manual_drive())
 
     def mark(self, key):
         self.last[key] = monotonic()
+
+    def observe_lidar(self, message):
+        self.mark("lidar" if has_scan_returns(message) else "lidar_empty")
+
+    def observe_odometry(self, message):
+        if (not self.runtime.microros_odom
+                or (message.header.frame_id, message.child_frame_id) == ("odom", self.runtime.base_frame)):
+            self.mark("odom")
 
     def observation(self, key, message):
         try:
@@ -165,6 +188,16 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
     def open_logs(self, _):
         Gtk.show_uri_on_window(self, self.runtime.log_dir.as_uri(), Gdk.CURRENT_TIME)
 
+    def open_simulation(self, _):
+        self.stop_manual_drive()
+        command = [sys.executable, str(LAUNCHER_PATH), "app", "--simulate-world",
+                   "--work-dir", str(self.runtime.work)]
+        try:
+            with (self.runtime.log_dir / "simulation-ui.log").open("a") as log:
+                subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as exc:
+            self.notice.set_text(f"Không mở được Lyo giả lập. {exc}")
+
     def external(self, group, normal):
         if group == "mapping2d":
             return "slam_toolbox" in normal
@@ -178,6 +211,10 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         return self.http_up
 
     def start_inputs(self, normal):
+        if self.runtime.simulation:
+            if not self.runtime.owned("simulation"):
+                return self.runtime.start_simulation(self.sim_image)
+            return True
         topics = {"scan": "x3_scan_stable", "odometry": "CLaserOdometry2DNode"}
         if self.runtime.stopping("lidar"):
             return False
@@ -186,7 +223,10 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         return self.runtime.start_commands("lidar", commands)
 
     def retry_inputs(self, _):
-        self.start_inputs(set(self.node.get_node_names()))
+        if self.runtime.microros_odom and "board-odom" in self.runtime.errors:
+            self.runtime.start("board-odom", None)
+        if self.runtime.owned("mapping2d") or self.runtime.owned("navigation"):
+            self.start_inputs(set(self.node.get_node_names()))
 
     def start_group(self, group, *, continuation=None):
         if self.runtime.owned(group) or self.closing:
@@ -241,16 +281,18 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             self.start_group(group)
 
     def stop_groups(self, group=None):
+        if group in (None, "navigation"):
+            self.stop_manual_drive()
         if self.new_map_phase and group in (None, "mapping2d"):
             return
-        if group in (None, "navigation"):
-            self.release_joy()
         if group in (None, "mapping2d") and self.checkpoint_before_stop(lambda: self.stop_running_groups(group)):
             return
         self.stop_running_groups(group)
 
     def stop_running_groups(self, group):
         if group in (None, "navigation"):
+            if self.runtime.simulation:
+                self.cancel_sim_navigation()
             self.nav_start_deadline = None
             self.clear_planner_state()
         if group in (None, "vision"):
@@ -282,9 +324,13 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             return (f"{self.opened_map.parent.name} / {self.opened_map.name} · cuộn để phóng"
                     if self.opened_map else "")
         if mode == "plan":
+            if self.runtime.simulation and self.sim_goal_status:
+                return self.sim_goal_status
             return self.plan_status or "Bấm vào ô trống để chọn điểm đầu, sau đó chọn điểm đích."
         if mode == "drive":
-            return "Tín hiệu thử dùng kênh riêng trên Ubuntu."
+            if not self.drive_link:
+                return "Tín hiệu thử dùng kênh riêng trên Ubuntu."
+            return "Đang dùng bo giả lập." if self.drive_link.mode == "sim" else ""
         if mode == "camera":
             return ""
         if not self.fresh(mode):
@@ -314,7 +360,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
     def probe_llm(self):
         def probe():
             try:
-                with build_opener(ProxyHandler({})).open("http://127.0.0.1:8080/health", timeout=1) as reply:
+                with build_opener(ProxyHandler({})).open(f"{self.runtime.llm_url}/health", timeout=1) as reply:
                     ok = json.load(reply).get("status") == "ok"
             except (OSError, ValueError):
                 ok = False
@@ -327,8 +373,20 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
 
     def refresh(self):
         normal = set(self.node.get_node_names())
+        if self.pi_link and self.pi_link.panel.get_visible():
+            self.pi_link.refresh()
         self.update_sensor_status(self.lidar_status, "LiDAR", self.fresh("lidar"))
+        if not self.fresh("lidar") and self.fresh("lidar_empty"):
+            self.lidar_status.set_text("LiDAR · không có điểm đo")
         self.update_sensor_status(self.orbbec_status, "Orbbec", self.fresh("camera"))
+        board_error = "board-odom" in self.runtime.errors
+        if self.runtime.microros_odom:
+            ready_odom = self.fresh("odom")
+            self.odom_status.set_text("Odom · lỗi" if board_error else
+                                      "Odom · MicroROS" if ready_odom else "Odom · chờ bo")
+            self.odom_status.set_tooltip_text(self.runtime.errors.get("board-odom"))
+            set_class(self.odom_status, "online", ready_odom)
+            set_class(self.odom_status, "waiting", not ready_odom)
         ready = {
             "mapping2d": self.fresh("odom") and self.fresh("map", 30),
             "mapping3d": self.fresh("rgbd_info"),
@@ -337,11 +395,13 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             "llm": self.http_up,
         }
         discovering = monotonic() - self.started_at < 2
-        self.stop_all.set_sensitive(not self.new_map_phase and not self.closing
-                                    and bool(self.runtime.jobs or self.vision_target))
+        armed = bool(self.drive_link and self.drive_link.lease)
+        self.stop_all.set_sensitive(armed or (not self.new_map_phase and not self.closing
+                                             and bool(self.runtime.jobs or self.vision_target)))
         shared_inputs = self.runtime.owned("mapping2d") or self.runtime.owned("navigation")
-        self.retry_lidar.set_visible(shared_inputs and "lidar" in self.runtime.errors)
-        self.retry_lidar.set_sensitive(not self.runtime.owned("lidar"))
+        self.retry_lidar.set_visible(board_error or (shared_inputs and "lidar" in self.runtime.errors))
+        self.retry_lidar.set_label("Thử lại cảm biến" if board_error else "Thử lại LiDAR")
+        self.retry_lidar.set_sensitive(not self.runtime.owned("board-odom" if board_error else "lidar"))
         for group, (status, button) in self.rows.items():
             group_jobs = [item for item in self.runtime.jobs.values() if item[0] == group]
             owned = bool(group_jobs)
@@ -402,6 +462,9 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.reset_line.set_sensitive(self.runtime.line_hsv is not None)
         self.result.set_text(self.result_text())
         now = monotonic()
+        self.refresh_manual_drive(now)
+        if self.runtime.simulation:
+            self.refresh_sim_navigation()
         rate = self.render_rate.rate(now)
         camera_view = self.mode not in (*MAP_VIEWS, "drive")
         preview_status = []
@@ -413,10 +476,11 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
         self.update_visible_commands()
         self.ask_button.set_sensitive(self.http_up and not self.ask_pending and not self.closing)
         if self.mode == "camera":
-            on_pi = "Pi 5: đang chờ số liệu"
+            source = "Giả lập" if self.runtime.simulation else "Pi 5"
+            on_pi = f"{source}: đang chờ số liệu"
             if self.fresh("pi_rates"):
                 raw, sent, rgbd = self.pi_camera_rates
-                on_pi = f"Pi 5: cảm biến {raw:.1f} · gửi xem nhanh {sent:.1f} · gửi RGB-D {rgbd:.1f}"
+                on_pi = f"{source}: cảm biến {raw:.1f} · gửi xem nhanh {sent:.1f} · gửi RGB-D {rgbd:.1f}"
             self.camera_status.set_text(f"{on_pi}\nUbuntu: nhận xem nhanh {self.preview_in.rate(now):.1f} · "
                                         f"hiển thị {rate:.1f} · nhận RGB-D {self.pairs_in.rate(now):.1f} hình/giây")
         if not self.closing:
@@ -436,8 +500,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             for _ in range(6):
                 executor.spin_once(timeout_sec=0)
         now = monotonic()
-        if self.joy_axes is not None and now - self.last_joy >= .10:
-            self.send_joy(self.joy_axes, True)
+        self.tick_manual_drive(now)
         if self.plan_pending and now > self.plan_deadline:
             self.plan_generation += 1
             self.plan_pending = False
@@ -480,7 +543,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             self.ask_pending = False
             self.ask_button.set_sensitive(self.http_up)
 
-        self.background(self.runtime.command("ask", "llm", "--", text), 70, done)
+        endpoint = f"{self.runtime.llm_url}/v1/chat/completions"
+        self.background(self.runtime.command("ask", "llm", "--endpoint", endpoint, "--", text), 70, done)
 
     def background(self, command, timeout, callback):
         def task():
@@ -496,23 +560,30 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
     def close_requested(self, *_):
         if self.closing:
             return True
+        self.stop_manual_drive()
         if self.new_map_phase:
             self.notice.set_text("Đang tự lưu phiên quét 2D…" if self.new_map_phase == "checkpoint"
                                  else "Đang xử lý phiên quét. Hãy chờ một lát rồi đóng Lyo.")
             return True
-        self.release_joy()
         if not self.checkpoint_before_stop(self.finish_close):
             self.finish_close()
         return True
 
     def finish_close(self):
         self.closing = True
-        self.release_joy()
+        self.stop_manual_drive()
+        if self.runtime.simulation:
+            self.cancel_sim_navigation()
         self.runtime.stop()
         self.notice.set_text("Đang dừng các chức năng…")
 
+    def reopen_for_network(self):
+        self.get_application().reopen_pi_panel = True
+        self.finish_close()
+
     def release_ros(self, *_):
         self.closing = True
+        self.stop_manual_drive()
         GLib.source_remove(self.tick_source)
         for executor in self.executors:
             executor.shutdown()
@@ -522,15 +593,24 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, V
             context.try_shutdown()
 
 
-def desktop_app(work, state, domain):
-    app = Gtk.Application(application_id=DESKTOP_ID)
+def desktop_app(work, state, domain, drive_mode=None, simulation=False, sim_image=None,
+                *, odom_source="rf2o", laser_mount=None):
+    app = Gtk.Application(application_id=f"{DESKTOP_ID}.Simulation" if simulation else DESKTOP_ID)
+    open_pi_panel = os.environ.pop("LYO_OPEN_PI_PANEL", "") == "1" and not simulation
 
     def activate(application):
         window = application.get_active_window()
         if window is None:
-            window = ControlWindow(application, work, state, domain)
+            window = ControlWindow(application, work, state, domain, drive_mode, simulation, sim_image,
+                                   odom_source=odom_source, laser_mount=laser_mount)
             window.show_all()
+            if open_pi_panel:
+                GLib.idle_add(window.pi_link.connect, None)
         window.present()
 
     app.connect("activate", activate)
-    return app.run([])
+    status = app.run([])
+    if getattr(app, "reopen_pi_panel", False):
+        os.environ["LYO_OPEN_PI_PANEL"] = "1"
+        os.execv(sys.executable, [sys.executable, "-B", str(LAUNCHER_PATH), *sys.argv[1:]])
+    return status

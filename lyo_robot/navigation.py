@@ -1,8 +1,14 @@
 """AMCL and Nav2 configuration and their isolated LiDAR and odometry relay."""
 
+import json
 from pathlib import Path
 
+from .microros_odometry import MICROROS_BASE
 from .ros_runtime import read_package_yaml, ros, write_yaml
+
+# Measured outline in metres. The chassis is provisionally centred on the wheel rectangle.
+MICROROS_FOOTPRINT = ((.12, .135), (-.12, .135), (-.12, -.135), (.12, -.135))
+
 
 def navigation(args, state):
     path = args.params
@@ -12,11 +18,26 @@ def navigation(args, state):
         amcl.update(base_frame_id=args.base_frame, robot_model_type="nav2_amcl::OmniMotionModel")
         for name in ("behavior_server", "bt_navigator"):
             config[name]["ros__parameters"]["robot_base_frame"] = args.base_frame
+        simulate_motion = getattr(args, "sim_motion", False)
+        real_chassis = args.base_frame == MICROROS_BASE and not simulate_motion
         for name in ("local_costmap", "global_costmap"):
-            config[name][name]["ros__parameters"]["robot_base_frame"] = args.base_frame
-        if getattr(args, "sim_motion", False) or getattr(args, "bounded_drive", False):
+            costmap = config[name][name]["ros__parameters"]
+            costmap["robot_base_frame"] = args.base_frame
+            if real_chassis:
+                costmap.pop("robot_radius", None)
+                costmap["footprint"] = json.dumps(MICROROS_FOOTPRINT)
+            elif simulate_motion:
+                from .simulation import ROBOT_RADIUS
+
+                costmap["robot_radius"] = ROBOT_RADIUS
+        if real_chassis:
+            follow = config["controller_server"]["ros__parameters"]["FollowPath"]
+            follow["critics"] = ["ObstacleFootprint" if critic == "BaseObstacle" else critic
+                                 for critic in follow["critics"]]
+            if "BaseObstacle.scale" in follow:
+                follow["ObstacleFootprint.scale"] = follow.pop("BaseObstacle.scale")
+        if simulate_motion or getattr(args, "bounded_drive", False):
             from .drive import MAX_LINEAR, MAX_ROTATION
-            from .simulation import ROBOT_RADIUS
 
             linear_limit = .08 if getattr(args, "bounded_drive", False) else MAX_LINEAR
             amcl.update(update_min_a=.10, update_min_d=.06)
@@ -27,8 +48,6 @@ def navigation(args, state):
             controller["FollowPath"].update(max_vel_x=linear_limit, min_vel_y=-.08, max_vel_y=.08,
                                             max_speed_xy=linear_limit, max_vel_theta=MAX_ROTATION,
                                             xy_goal_tolerance=.14, trans_stopped_velocity=.02, vy_samples=9)
-            for name in ("local_costmap", "global_costmap"):
-                config[name][name]["ros__parameters"]["robot_radius"] = ROBOT_RADIUS
             config["velocity_smoother"]["ros__parameters"].update(
                 max_velocity=[linear_limit, .08, MAX_ROTATION],
                 min_velocity=[-linear_limit, -.08, -MAX_ROTATION],

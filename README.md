@@ -202,6 +202,8 @@ Bài thử phần cứng dùng Pi 5 với hai container cảm biến đã chuẩ
 
 Từ thư mục dự án, chạy `python3 rosmaster_x3.py app --work-dir "$LYO_WORK"`. Khi mở terminal mới, đặt lại `LYO_ROOT` và `LYO_WORK` như ở mục 1. Trên máy đã cài biểu tượng **LyoRobotLidar**, có thể mở bằng biểu tượng đó.
 
+Lyo mặc định dùng odometry và bảng lái của bo MicroROS ESP32-S3 khi mở cho xe thật. Bảng lái cần đầu nối MicroROS trên Pi và chỉ hoạt động khi bấm **Cho phép lái bo MicroROS**. Để dùng Lyo chỉ với LiDAR, mở app với `--odom-source rf2o`.
+
 Để tạo biểu tượng trên Ubuntu, chạy một lần từ thư mục dự án.
 
 ```bash
@@ -240,6 +242,8 @@ Tìm **LyoRobotLidar** trong danh sách ứng dụng. Thanh bên trái có **Cam
 | Tín hiệu lái thử | Khi nhóm AMCL và Nav2 đã chạy, vào **Điều khiển thử**, giữ rồi nhả nút hướng để xem tín hiệu vận tốc. |
 
 Bản đồ mẫu `x3-slam-test.yaml` và `.png` dùng để mở và thử giao diện Nav2. Hãy lập bản đồ tại chỗ để thử AMCL trong phòng của bạn.
+
+Nav2 với odometry MicroROS dùng đường bao xe dài **24 cm**, rộng **27 cm** cho cả hai bản đồ chi phí. Đường bao tạm đặt đối xứng quanh `base_footprint` (tâm hình chữ nhật bốn bánh). Trước lần tự lái đầu tiên, đối chiếu khoảng nhô ra trước, sau, trái và phải tính từ tâm này. Nếu xe lệch tâm, cập nhật các tọa độ `MICROROS_FOOTPRINT` trong `lyo_robot/navigation.py` theo các số đo riêng.
 
 ## 5. Lệnh riêng trên Ubuntu
 
@@ -435,7 +439,7 @@ python3 rosmaster_x3.py --domain 20 --udp-only microros-check
 
 `microros-check` chỉ đọc và báo riêng bo, encoder và LiDAR. Firmware gốc có thể phát `/scan` rỗng. Firmware Lyo phát số đếm và lỗi từng cổng encoder, còn YDLIDAR S2 phát `/scan` qua container `ydlidar-s2` trên Pi. Lyo báo **LiDAR · không có điểm đo** khi chỉ thấy bản tin rỗng và bỏ qua chúng khi cấp dữ liệu cho SLAM hay Nav2.
 
-Trên Ubuntu, chạy Lyo với `--odom-source microros` để lấy `/odom_raw` từ MicroROS, đưa lên `/odom` và phát TF `odom → base_footprint`. Có thể thêm `export LYO_ODOM_SOURCE=microros` vào `$LYO_WORK/x3-env.sh` để lần sau mở Lyo bình thường. Chế độ này dùng odometry của bo ngay cả khi LiDAR và camera rút dây.
+Khi mở Lyo bình thường trên Ubuntu, ứng dụng lấy `/odom_raw` từ MicroROS, đưa lên `/odom` và phát TF `odom → base_footprint`. Chế độ này dùng odometry của bo ngay cả khi LiDAR và camera rút dây. Nếu tệp `$LYO_WORK/x3-env.sh` cài trước đây có đặt `LYO_ODOM_SOURCE=rf2o`, bỏ dòng đó để dùng mặc định MicroROS hoặc chọn rõ `--odom-source microros`.
 
 Để chạy bản đồ với odometry MicroROS, bấm **Kết nối Pi 5 → Vị trí LiDAR**. Lấy tâm hình chữ nhật bốn bánh chiếu xuống sàn làm mốc. Đo tới tâm mặt quét LiDAR theo bốn giá trị sau.
 
@@ -479,7 +483,7 @@ python3 rosmaster_x3.py drive-board --port "$YAHBOOM_PORT" --probe
 python3 rosmaster_x3.py --domain 20 --udp-only drive-board --port "$YAHBOOM_PORT"
 
 # Ubuntu, đóng Lyo đang mở trước khi khởi chạy
-python3 rosmaster_x3.py --domain 20 app --work-dir "$LYO_WORK" --drive-mode hardware
+python3 rosmaster_x3.py --domain 20 app --work-dir "$LYO_WORK" --drive-mode hardware --odom-source rf2o
 ```
 
 Lệnh `--probe` đọc phiên bản firmware mà không gửi lệnh động cơ. Chế độ lái thật hiện nút **Cho phép lái bo Yahboom**. Đầu nhận xác minh firmware, chờ encoder hợp lệ và xác nhận phiên lái ở tốc độ 0 trước khi nhận lệnh chạy. Giới hạn trên Pi là 0,12 m/s theo mặt sàn và 0,35 rad/s khi xoay. Nếu mất lệnh trong 250 ms hoặc thiếu báo cáo encoder trong 400 ms, tiến trình Pi gửi tốc độ 0 vào chu kỳ kế tiếp và hủy phiên. Lyo cần được bật lái lại sau khi kết nối phục hồi.

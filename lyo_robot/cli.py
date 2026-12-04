@@ -110,11 +110,12 @@ def arguments():
     modes = parser.add_subparsers(dest="mode", required=True)
     app = modes.add_parser("app", help=f"Open the {DESKTOP_NAME} Ubuntu application.")
     app.add_argument("--work-dir", type=Path, default=LAUNCHER_PATH.parent.parent / "work")
-    app.add_argument("--drive-mode", choices=DRIVE_MODES, help="Enable the corresponding manual-drive controls.")
+    app.add_argument("--drive-mode", choices=DRIVE_MODES,
+                     help="Select manual-drive controls (MicroROS by default with board odometry).")
     app.add_argument("--simulate-world", action="store_true", help="Open a local Lyo simulation with virtual sensors.")
     app.add_argument("--sim-image", type=Path, help="Optional vision test image for the simulated camera.")
     app.add_argument("--odom-source", choices=("rf2o", "microros"),
-                     help="Use LiDAR odometry or the MicroROS board (LYO_ODOM_SOURCE).")
+                     help="Select odometry (LYO_ODOM_SOURCE; defaults to MicroROS for the real Lyo).")
     app.add_argument("--laser-mount", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"),
                      help="Measured LiDAR pose from base_footprint in meters and radians (MicroROS).")
     app.add_argument("--loaded", action="store_true", help=argparse.SUPPRESS)
@@ -289,12 +290,15 @@ def main():
     if args.mode == "app":
         work = desktop_environment(args)
         odom_source = "rf2o" if args.simulate_world else (
-            args.odom_source or os.environ.get("LYO_ODOM_SOURCE", "rf2o"))
+            args.odom_source or os.environ.get("LYO_ODOM_SOURCE")
+            or ("rf2o" if args.drive_mode in ("hardware", "sim") else "microros"))
         if odom_source not in ("rf2o", "microros") or (args.laser_mount and odom_source != "microros"):
             print("Set the odometry source to rf2o or microros. --laser-mount requires microros.", file=sys.stderr)
             return 1
         if args.simulate_world:
             args.domain, args.drive_mode, args.local_only = SIM_DOMAIN, "sim", True
+        elif odom_source == "microros" and args.drive_mode is None:
+            args.drive_mode = "microros"
         args.state_dir = work / ("x3-simulation" if args.simulate_world else "x3-control")
         args.udp_only = True
         state = configure(args)

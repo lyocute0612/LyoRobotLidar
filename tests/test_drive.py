@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from lyo_robot.drive import COMMAND_TIMEOUT, ENCODER_TIMEOUT, DriveSession, decode
 from lyo_robot.yahboom import STOP, EncoderReports, command_packet
+from lyo_robot.teleop import joy_velocity
 
 
 def encoder_frame(counts):
@@ -102,6 +103,23 @@ class DriveSessionTests(unittest.TestCase):
         self.assertEqual(self.session.velocity, STOP)
         self.assertEqual(decode("[]"), {})
         self.assertEqual(decode("{" * 601), {})
+
+    def test_microros_speed_profiles_preserve_lateral_cap_and_watchdog(self):
+        self.session = DriveSession(.25, .12)
+        self.session.advance(1, True)
+        self.request(1)
+        for seq, speed in enumerate((.05, .15, .25), 2):
+            self.request(seq, joy_velocity((0, .5, 0), speed))
+            self.assertEqual(self.session.velocity, (speed, 0., 0.))
+        self.request(5, joy_velocity((.5, 0, 0), .25))
+        self.assertEqual(self.session.velocity, (0., .12, 0.))
+        self.request(6, (.25, .25, 2))
+        x, y, yaw = self.session.velocity
+        self.assertAlmostEqual((x*x+y*y)**.5, .25)
+        self.assertLessEqual(y, .12)
+        self.assertEqual(yaw, .35)
+        self.session.advance(1 + COMMAND_TIMEOUT, True)
+        self.assertEqual(self.session.velocity, STOP)
 
 
 if __name__ == "__main__":

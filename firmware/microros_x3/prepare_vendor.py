@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
+import shutil
 import tarfile
 import zipfile
 
@@ -29,6 +30,51 @@ def save(root, filename, content):
     target = root.joinpath(*name.parts)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(content)
+
+
+def poll_imu_fifo(path):
+    source = path.read_text()
+    interrupt = source.index("static void IRAM_ATTR gpio_isr_handler")
+    source = source[:interrupt] + source[source.index("\n/*\n", interrupt):]
+    source = source.replace("static volatile int isr_count = 0; \n", "")
+    source = source.replace("    Icm42670p_GPIO_Init();\n", "")
+    source = source.replace("ODR_400_HZ", "ODR_100_HZ")
+    begin = source.index("    while (1)", source.index("static void Icm42670p_Task"))
+    end = source.index("\n    vTaskDelete(NULL);", begin)
+    loop = """    // Poll the FIFO so a noisy IMU interrupt line cannot monopolize the CPU.
+    while (1)
+    {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        rc = Icm42670p_Update_Imu_Data();
+        if (rc < 0)
+        {
+            ESP_LOGE(TAG, "Read data error:%d", rc);
+        }
+    }
+"""
+    path.write_text(source[:begin] + loop + source[end:])
+
+
+def configure_imu_bus(destination):
+    bus = destination / "i2c_master"
+    shutil.copyfile(Path(__file__).with_name("imu_i2c.c"), bus / "i2c_master.c")
+    cmake = bus / "CMakeLists.txt"
+    cmake.write_text(cmake.read_text().replace("REQUIRES driver", "REQUIRES driver esp_timer esp_rom"))
+    fifo = destination / "inv_imu/inv_imu_driver.c"
+    source = fifo.read_text()
+    beginning = source.index("\t\t\tif (status |=\n\t\t\t    inv_imu_read_reg(s, FIFO_DATA")
+    source = source[:beginning] + source[beginning:].replace(
+        "if (status |=\n\t\t\t    inv_imu_read_reg(s, FIFO_DATA, packet_size * packet_count, s->fifo_data)) {",
+        """// A corrupted packet count must not overrun the receive buffer.
+			if (packet_count > sizeof(s->fifo_data) / packet_size) {
+				status |= INV_ERROR_SIZE;
+			} else {
+				status |= inv_imu_read_reg(s, FIFO_DATA, packet_size * packet_count, s->fifo_data);
+			}
+			if (status) {""",
+        1,
+    )
+    fifo.write_text(source)
 
 
 def main():
@@ -71,13 +117,23 @@ def main():
 
     pwm = destination / "pwm_motor/CMakeLists.txt"
     pwm.write_text(pwm.read_text().replace("REQUIRES driver", "REQUIRES driver bdc_motor"))
+    pwm_header = destination / "pwm_motor/pwm_motor.h"
+    pwm_header.write_text(pwm_header.read_text().replace(
+        "PWM_MOTOR_DEAD_ZONE              (200)", "PWM_MOTOR_DEAD_ZONE              (0)"))
+    battery = destination / "battery/battery.c"
+    battery.write_text(battery.read_text().replace("pdMS_TO_TICKS(100)", "pdMS_TO_TICKS(50)"))
+    encoder = destination / "encoder/encoder.c"
+    # Reject short spikes while retaining the edges of a 333 rpm, 1320-count wheel.
+    encoder.write_text(encoder.read_text().replace(".max_glitch_ns = 1000,", ".max_glitch_ns = 10000,"))
+    poll_imu_fifo(destination / "icm42670p/icm42670p.c")
+    configure_imu_bus(destination)
     component = destination / "micro_ros_espidf_component"
     meta = component / "colcon.meta"
     configuration = json.loads(meta.read_text())
     flags = configuration["names"]["rmw_microxrcedds"]["cmake-args"]
     for i, flag in enumerate(flags):
         if flag.startswith("-DRMW_UXRCE_MAX_PUBLISHERS="):
-            flags[i] = "-DRMW_UXRCE_MAX_PUBLISHERS=6"
+            flags[i] = "-DRMW_UXRCE_MAX_PUBLISHERS=7"
         elif flag.startswith("-DRMW_UXRCE_MAX_SUBSCRIPTIONS="):
             flags[i] = "-DRMW_UXRCE_MAX_SUBSCRIPTIONS=4"
     meta.write_text(json.dumps(configuration, indent=4) + "\n")

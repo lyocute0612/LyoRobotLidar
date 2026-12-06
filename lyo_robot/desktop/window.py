@@ -65,6 +65,9 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
         self.archive_dir = state / "maps" / "luu-tru"
         self.checkpoint_dir = state / "maps" / "tu-dong"
         self.checkpoint_map = latest_scan_checkpoint(self.checkpoint_dir)
+        self.last_saved_map = self.checkpoint_map
+        self.map_plan_pending = None
+        self.map_stop_times = {}
         self.archived_map = None
         self.opened_map = None
         self.resume_selection = None
@@ -82,6 +85,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
         self.odometry_info = None
         self.map3d_node_id = None
         self.next_map_request = 0.0
+        self.color_map_request = None
         self.scan_feed = self.tf_buffer = self.tf_listener = None
         self.map_zone = self.map_drag = None
         self.pose_drag = self.pose_tool = self.amcl_pose = None
@@ -282,6 +286,9 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
     def start_group(self, group, *, continuation=None):
         if self.runtime.owned(group) or self.closing:
             return
+        if group in ("mapping2d", "navigation") and self.map_plan_pending:
+            self.notice.set_text("Đang chuyển bản đồ vừa lưu sang tính đường…")
+            return
         if group == "vision":
             self.vision_enabled = True
             self.runtime.errors.pop("vision", None)
@@ -334,6 +341,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
             self.last.pop("localized_3d", None)
             self.last.pop("map3d_update", None)
             self.next_map_request = 0.0
+            self.dense_cloud_at = -100.
         started = self.runtime.start(group, self.map_path)
         if group == "navigation" and started:
             self.nav_start_deadline = monotonic() + 30
@@ -362,6 +370,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
             self.notice.set_text(f"Đang tạo bản đồ ORB-SLAM2 trong {self.runtime.orb_map}.")
 
     def stop_groups(self, group=None):
+        if group in (None, "navigation"):
+            self.map_plan_pending = None
         if group is None or (self.auto_mode and group in ("mapping2d", "vision", "navigation")):
             self.stop_autonomy()
         if group in (None, "navigation"):
@@ -373,6 +383,9 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
         self.stop_running_groups(group)
 
     def stop_running_groups(self, group):
+        for name in ("mapping2d", "navigation"):
+            if group in (None, name) and self.runtime.owned(name):
+                self.map_stop_times[name] = monotonic()
         if group in (None, "navigation"):
             if self.nav_drive_available:
                 self.cancel_sim_navigation()
@@ -410,7 +423,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
             if current:
                 result.append(self.map3d_status())
             if self.cloud is not None:
-                result.append(f"{self.cloud[0]:,} điểm · kéo để xoay · cuộn để phóng")
+                color = "màu RGB camera" if getattr(self, "cloud_has_rgb", False) else "nguồn không có màu RGB"
+                result.append(f"{self.cloud[0]:,} điểm · {color} · kéo để xoay · cuộn để phóng")
             return "\n".join(result)
         if mode == "archive":
             return (f"{self.opened_map.parent.name} / {self.opened_map.name} · cuộn để phóng"
@@ -493,8 +507,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
         discovering = monotonic() - self.started_at < 2
         armed = bool(self.drive_link and self.drive_link.lease)
         self.stop_all.set_sensitive(armed or (not self.new_map_phase and not self.closing
-                                             and bool(self.runtime.jobs or self.vision_target)))
-        shared_inputs = self.runtime.owned("mapping2d") or self.runtime.owned("navigation")
+                                             and bool(self.runtime.jobs or self.vision_target or self.map_plan_pending)))
+        shared_inputs = bool(self.map_plan_pending) or self.runtime.owned("mapping2d") or self.runtime.owned("navigation")
         self.retry_lidar.set_visible(board_error or (shared_inputs and "lidar" in self.runtime.errors))
         self.retry_lidar.set_label("Thử lại cảm biến" if board_error else "Thử lại LiDAR")
         self.retry_lidar.set_sensitive(not self.runtime.owned("board-odom" if board_error else "lidar"))
@@ -539,12 +553,17 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
                 button.set_label("Đang lưu…")
             elif changing_map == "starting":
                 button.set_label("Đang chuẩn bị…")
+            opening_map = group == "navigation" and self.map_plan_pending is not None
+            if opening_map:
+                button.set_label("Đang mở bản đồ…")
             other_mapper = group == "mapping3d" and self.runtime.owned("orbslam2")
-            button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map or other_mapper))
+            button.set_sensitive(not (stopping or outside or discovering or self.closing or changing_map
+                                      or other_mapper or opening_map))
         for page, groups in (("map", ("mapping2d", "mapping3d", "orbslam2", "lidar")),
                              ("vision", ("vision",)), ("navigation", ("navigation", "lidar"))):
             self.page_errors[page].set_visible(any(group in self.runtime.errors for group in groups))
         self.save.set_sensitive(self.fresh("map", 30) and not self.new_map_phase and not self.closing)
+        self.plan_saved_map.set_sensitive(not (self.new_map_phase or self.map_plan_pending or self.closing))
         slam_job = self.runtime.jobs.get("slam")
         can_scan = bool(slam_job and slam_job[2] is None and self.fresh("map", 30)
                         and not self.new_map_phase and not self.closing)
@@ -568,7 +587,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
             self.refresh_sim_navigation()
         self.refresh_assist_buttons()
         rate = self.render_rate.rate(now)
-        camera_view = self.mode not in (*MAP_VIEWS, "drive")
+        camera_view = self.mode not in MAP_VIEWS
         preview_status = []
         if camera_view and self.camera_zoom > 1:
             preview_status.append(f"{self.camera_zoom:.2g}×")
@@ -625,10 +644,13 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
                 self.runtime.errors.setdefault("navigation", "Nav2 chưa sẵn sàng sau 30 giây. Xem Nhật ký.")
                 self.stop_running_groups("navigation")
         self.advance_new_map(now)
-        if (self.mode == "map3d" and self.cloud is None and now >= self.next_map_request
+        needs_color_map = self.runtime.owned("mapping3d") and getattr(self, "dense_cloud_at", -100.) < 0.
+        map_request_ready = self.color_map_request is None or self.color_map_request.done()
+        if (self.mode == "map3d" and (self.cloud is None or needs_color_map) and now >= self.next_map_request
+                and map_request_ready
                 and self.publish_3d.service_is_ready()):
             self.next_map_request = now + 4
-            self.publish_3d.call_async(PublishMap.Request(global_map=True, optimized=True))
+            self.color_map_request = self.publish_3d.call_async(PublishMap.Request(global_map=True, optimized=True))
         if self.closing and not self.runtime.jobs:
             self.destroy()
             return False

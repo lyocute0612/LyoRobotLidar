@@ -2,6 +2,7 @@
 
 import math
 import sys
+from collections import Counter
 from time import monotonic
 
 BOARD_NODE = "YB_Car_Node"
@@ -11,6 +12,7 @@ BOARD_OUTPUTS = {
     "battery": "std_msgs/msg/UInt16",
 }
 ENCODER_OUTPUTS = {
+    ENCODER_PORTS_TOPIC: "std_msgs/msg/Int64MultiArray",
     "wheel_encoders": "std_msgs/msg/Int64MultiArray",
     "encoder_fault_ports": "std_msgs/msg/UInt16",
 }
@@ -65,36 +67,74 @@ def probe_microros(port):
     return 1
 
 
-def check_microros(timeout, namespace):
+def check_microros(timeout, namespace, *, observe=False, require_encoders=False):
     """Verify the board's graph and fresh telemetry without publishing commands."""
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from rosidl_runtime_py.utilities import get_message
     from .lidar import has_scan_returns
+    from .microros_calibration import PoseMeasurement, planar_pose
 
     namespace = board_namespace(namespace)
     prefix = namespace.rstrip("/")
     rclpy.init()
     node = rclpy.create_node("lyo_microros_check")
     expected_outputs = BOARD_OUTPUTS | ENCODER_OUTPUTS
+    freshness = 1.6
+    observation_gap = .55
     try:
-        heard = {}
+        heard, values, endpoint = {}, {}, {}
+        received = Counter()
+        interrupted = set()
+        first_ports = None
+        measurement = PoseMeasurement()
         last_scan = last_valid_scan = float("-inf")
-        counts = fault = None
-        board_ok = encoders_advertised = encoders_ok = False
+        board_ok = False
+
+        def publish_source(kind):
+            sources = node.get_publishers_info_by_topic(f"{prefix}/{kind}")
+            if not sources:
+                return "not advertised", None
+            if len(sources) == 1 and (sources[0].node_name, sources[0].node_namespace) == (BOARD_NODE, namespace):
+                return "", tuple(sources[0].endpoint_gid)
+            return "ambiguous publisher", None
+
+        def source_status(kind, now):
+            error, gid = publish_source(kind)
+            if error:
+                return error
+            if gid != endpoint.get(kind):
+                return "waiting for valid samples"
+            return "live" if now - heard[kind] < freshness else "stale"
 
         def record(kind):
             def receive(message):
-                nonlocal counts, fault
-                if kind == "wheel_encoders":
+                nonlocal first_ports
+                error, gid = publish_source(kind)
+                if error:
+                    if kind in heard:
+                        interrupted.add(kind)
+                    return
+                if kind in (ENCODER_PORTS_TOPIC, "wheel_encoders"):
                     if len(message.data) != 4:
                         return
-                    counts = tuple(message.data)
+                    values[kind] = tuple(message.data)
+                    if kind == ENCODER_PORTS_TOPIC and first_ports is None:
+                        first_ports = values[kind]
                 elif kind == "encoder_fault_ports":
                     if not 0 <= message.data <= 0xF:
                         return
-                    fault = message.data
-                heard[kind] = monotonic()
+                    values[kind] = message.data
+                elif kind == "odom_raw" and observe:
+                    pose = planar_pose(message)
+                    if pose is None:
+                        return
+                    measurement.add(pose)
+                now = monotonic()
+                if kind in heard and (now - heard[kind] >= observation_gap or endpoint[kind] != gid):
+                    interrupted.add(kind)
+                heard[kind], endpoint[kind] = now, gid
+                received[kind] += 1
             return receive
 
         def receive_scan(message):
@@ -102,14 +142,6 @@ def check_microros(timeout, namespace):
             last_scan = monotonic()
             if has_scan_returns(message):
                 last_valid_scan = last_scan
-
-        def fresh_board_output(key, outputs):
-            topic = f"{prefix}/{key}"
-            expected_type = expected_outputs[key]
-            if expected_type not in outputs.get(topic, ()) or monotonic() - heard.get(key, -math.inf) >= 1.6:
-                return False
-            sources = node.get_publishers_info_by_topic(topic)
-            return len(sources) == 1 and (sources[0].node_name, sources[0].node_namespace) == (BOARD_NODE, namespace)
 
         for kind, type_name in expected_outputs.items():
             node.create_subscription(get_message(type_name), f"{prefix}/{kind}", record(kind),
@@ -119,33 +151,57 @@ def check_microros(timeout, namespace):
         started = monotonic()
         stop = started + timeout
         while monotonic() < stop:
-            rclpy.spin_once(node, timeout_sec=.15)
-            if (BOARD_NODE, namespace) not in node.get_node_names_and_namespaces():
-                board_ok = encoders_advertised = encoders_ok = False
+            rclpy.spin_once(node, timeout_sec=max(0., min(.15, stop - monotonic())))
+            if observe:
                 continue
-            inputs = dict(node.get_subscriber_names_and_types_by_node(BOARD_NODE, namespace))
-            outputs = dict(node.get_publisher_names_and_types_by_node(BOARD_NODE, namespace))
-            board_ok = (all(value in inputs.get(f"{prefix}/{key}", ()) for key, value in BOARD_INPUTS.items())
-                        and all(fresh_board_output(key, outputs) for key in BOARD_OUTPUTS))
-            encoders_advertised = any(f"{prefix}/{key}" in outputs for key in ENCODER_OUTPUTS)
-            encoders_ok = encoders_advertised and all(fresh_board_output(key, outputs) for key in ENCODER_OUTPUTS)
             now = monotonic()
-            if board_ok and (encoders_ok or not encoders_advertised) and now - last_valid_scan < 1.6 and now - started >= .5:
+            if now - started < 1. or now - last_valid_scan >= freshness or not all(
+                    source_status(kind, now) == "live" for kind in BOARD_OUTPUTS):
+                continue
+            port_status = source_status(ENCODER_PORTS_TOPIC, now)
+            fault_status = source_status("encoder_fault_ports", now)
+            if port_status == fault_status == "live" or (not require_encoders and port_status == "not advertised"):
                 break
+        now = monotonic()
+        for kind in (ENCODER_PORTS_TOPIC, "odom_raw"):
+            if now - heard.get(kind, -math.inf) >= observation_gap:
+                interrupted.add(kind)
+        if (BOARD_NODE, namespace) in node.get_node_names_and_namespaces():
+            inputs = dict(node.get_subscriber_names_and_types_by_node(BOARD_NODE, namespace))
+            board_ok = (all(value in inputs.get(f"{prefix}/{key}", ()) for key, value in BOARD_INPUTS.items())
+                        and all(source_status(kind, now) == "live" for kind in BOARD_OUTPUTS))
         print(f"Board {prefix}/{BOARD_NODE}: " + (
             "odometry, IMU and battery received" if board_ok else "missing or ambiguous board interface or telemetry"))
-        if encoders_ok:
-            print(f"Encoders FL/RL/FR/RR: {counts}. " +
-                  (f"Motor lock: no feedback on {fault_ports(fault)}." if fault else "No encoder fault reported."))
-        elif encoders_advertised:
-            print("Encoders: incomplete or stale encoder feedback.")
-        else:
-            print("Encoders: this board does not expose individual wheel counts or an encoder fault mask.")
-        now = monotonic()
-        print("LiDAR /scan: " + ("valid ranges" if now - last_valid_scan < 1.6 else
-              "messages without valid ranges" if now - last_scan < 1.6 else "no recent data"))
-        encoder_healthy = not encoders_advertised or (encoders_ok and fault == 0)
-        return 0 if board_ok and encoder_healthy else 1
+        port_status = source_status(ENCODER_PORTS_TOPIC, now)
+        fault_status = source_status("encoder_fault_ports", now)
+        fault = values.get("encoder_fault_ports") if fault_status == "live" else None
+        print(f"Physical encoders /wheel_encoder_ports: {port_status}.")
+        measured_ports = received[ENCODER_PORTS_TOPIC] > 1 and ENCODER_PORTS_TOPIC not in interrupted
+        if port_status == "live":
+            for i, count in enumerate(values[ENCODER_PORTS_TOPIC]):
+                diff = f" · Δ {count - first_ports[i]:+d}" if observe and measured_ports else ""
+                state = "fault unknown"
+                if fault is not None:
+                    state = "fault: no encoder feedback" if fault & (1 << i) else "no fault reported"
+                print(f"  M{i + 1}: {count:+d}{diff} · {state}")
+            if observe and not measured_ports:
+                print("  Encoder observation interrupted or insufficient. Repeat before using deltas.")
+        elif port_status == "not advertised" and source_status("wheel_encoders", now) == "live":
+            print(f"Wheel positions FL/RL/FR/RR only: {values['wheel_encoders']}.")
+        print(f"Encoder fault mask: {fault_status}." if fault is None else
+              f"Encoder fault mask: 0x{fault:X}" + (f" · {fault_ports(fault)}" if fault else "."))
+        if observe:
+            if received["odom_raw"] > 1 and "odom_raw" not in interrupted and source_status("odom_raw", now) == "live":
+                x, y, yaw = measurement.result()
+                print(f"Raw odometry movement: X {x:+.4f} m · Y {y:+.4f} m · yaw {yaw:+.2f}° accumulated.")
+            else:
+                print("Raw odometry measurement unavailable or interrupted.")
+        print("LiDAR /scan: " + ("valid ranges" if now - last_valid_scan < freshness else
+              "messages without valid ranges" if now - last_scan < freshness else "no recent data"))
+        ports_ok = port_status == "live" and (not observe or measured_ports)
+        if not require_encoders and port_status == "not advertised":
+            return 0 if board_ok and (fault == 0 or fault_status == "not advertised") else 1
+        return 0 if board_ok and ports_ok and fault == 0 else 1
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

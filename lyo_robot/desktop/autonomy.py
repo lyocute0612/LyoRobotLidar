@@ -112,16 +112,18 @@ class AutonomyMixin:
             return vision_velocity(mode, self.values.get(mode, {}))
         return None
 
-    def scan_mount_yaw(self, message):
+    def scan_mount(self, message):
         if self.runtime.base_frame == message.header.frame_id:
-            return 0.
+            return 0., 0., 0.
         if self.runtime.laser_mount is not None and message.header.frame_id == "laser_frame":
-            return self.runtime.laser_mount[3]
+            x, y, _, yaw = self.runtime.laser_mount
+            return x, y, yaw
         if self.laser_mount_buffer is not None:
             try:
                 transform = self.laser_mount_buffer.lookup_transform(self.runtime.base_frame,
                                                                     message.header.frame_id, Time())
-                return orientation_yaw(transform.transform.rotation)
+                t = transform.transform
+                return t.translation.x, t.translation.y, orientation_yaw(t.rotation)
             except TransformException:
                 pass
         return None
@@ -197,11 +199,12 @@ class AutonomyMixin:
                 self.drive_link.tick(now, STOP)
             return
         scan = self.auto_scan[0]
-        yaw = self.scan_mount_yaw(scan)
-        if yaw is None:
+        mount = self.scan_mount(scan)
+        if mount is None:
             self.stop_autonomy("Đã khóa lái vì chưa xác định được hướng LiDAR.")
             return
-        clearance = sectors(scan, yaw)
+        x, y, yaw = mount
+        clearance = sectors(scan, yaw, x, y)
         mode = self.auto_mode
         if mode in VISION_FOLLOW:
             command = self.vision_movement(mode)
@@ -230,8 +233,11 @@ class AutonomyMixin:
         if not self.auto_scan or monotonic() - self.auto_scan[1] > .5:
             return "Cảnh giới LiDAR · đang chờ điểm đo"
         scan = self.auto_scan[0]
-        yaw = self.scan_mount_yaw(scan)
-        values = [value for value in sectors(scan, yaw or 0.) if value is not None]
+        mount = self.scan_mount(scan)
+        if mount is None:
+            return "Cảnh giới LiDAR · đang chờ vị trí cảm biến"
+        x, y, yaw = mount
+        values = [value for value in sectors(scan, yaw, x, y) if value is not None]
         if not values:
             return "Cảnh giới LiDAR · không có khoảng cách hợp lệ"
         distance = min(values)

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static const DriveConfig factory = {
     .metres_per_tick = 3.141592653589793 * .08 / 1320.,
@@ -187,6 +188,45 @@ static void sparse_encoder_pulses(void)
     assert(drive.wheel_counts[0] > 0);
 }
 
+static void load_step(double speed, unsigned pause_steps, bool jitter, bool expect_fault, bool stop_early)
+{
+    DriveCore drive;
+    int pwm[WHEEL_COUNT];
+    int32_t raw[WHEEL_COUNT] = {0};
+    double distance[WHEEL_COUNT] = {0};
+    drive_init(&drive, factory);
+    drive_step(&drive, raw, .01, 0, 300, pwm);
+    drive_command(&drive, (Twist2D){0}, 0);
+    for (unsigned step = 1; step <= 180; ++step) {
+        const int64_t stamp = step * 10000;
+        const bool stopped = stop_early && step >= 110;
+        if (step % 5 == 1 || stopped) {
+            drive_command(&drive, (Twist2D){.x = stopped ? 0. : speed}, stamp);
+        }
+        for (unsigned port = 0; port < WHEEL_COUNT; ++port) {
+            const bool paused = port == 1 && step > 80 && step <= 80 + pause_steps;
+            if (!paused) {
+                distance[port] += speed * .01;
+            }
+            raw[port] = (int32_t)lround(distance[port] / factory.metres_per_tick);
+            if (paused && jitter) {
+                raw[port] += step % 2; // +/- one tick must not mask a blocked wheel.
+            }
+        }
+        drive_step(&drive, raw, .01, stamp, 300, pwm);
+        if (stopped || drive.encoder_fault_ports) {
+            assert_idle(pwm);
+        }
+        if (speed >= .12 && step >= 117) {
+            assert(drive.encoder_fault_ports == 2);
+        }
+    }
+    assert(drive.encoder_fault_ports == (expect_fault ? 2 : 0));
+    if (expect_fault) {
+        assert(!drive.armed);
+    }
+}
+
 static void fail_closed(void)
 {
     DriveCore drive;
@@ -218,6 +258,38 @@ static void fail_closed(void)
     assert(!drive.armed);
 }
 
+static void smooth_launch_and_stop(double request)
+{
+    DriveCore drive;
+    drive_init(&drive, factory);
+    int32_t raw[WHEEL_COUNT] = {0};
+    int pwm[WHEEL_COUNT], previous = 0;
+    double speed = 0., distance = 0.;
+    drive_step(&drive, raw, .01, 0, 300, pwm);
+    drive_command(&drive, (Twist2D){0}, 0);
+    for (unsigned step = 1; step <= 250; ++step) {
+        const int64_t stamp = step * 10000;
+        if (step % 5 == 1) {
+            drive_command(&drive, (Twist2D){.x = request}, stamp);
+        }
+        drive_step(&drive, raw, .01, stamp, 300, pwm);
+        assert(pwm[0] >= 0 && pwm[0] <= 300);
+        assert(abs(pwm[0] - previous) <= 8);
+        previous = pwm[0];
+        const double target_speed = fmax(0., pwm[0] - 64.) * .0035;
+        speed += .12 * (target_speed - speed);
+        distance += speed * .01;
+        for (unsigned port = 0; port < WHEEL_COUNT; ++port) {
+            raw[port] = (int32_t)lround(distance / factory.metres_per_tick);
+        }
+    }
+    assert(drive.armed && drive.encoder_fault_ports == 0);
+    close_to(drive.measured.x, fmin(request, .25), .022);
+    drive_command(&drive, (Twist2D){0}, 2510000);
+    drive_step(&drive, raw, .01, 2510000, 300, pwm);
+    assert_idle(pwm);
+}
+
 int main(void)
 {
     check_targets(&factory, (Twist2D){.08, 0, 0}, (double[]){.08,.08,.08,.08});
@@ -240,7 +312,17 @@ int main(void)
         }
     }
     sparse_encoder_pulses();
+    load_step(.05, 40, false, false, false);
+    load_step(.05, 65, false, true, false);
+    load_step(.05, 65, true, true, false);
+    load_step(.15, 40, false, true, false);
+    load_step(.05, 65, false, false, true);
     fail_closed();
+    smooth_launch_and_stop(.05);
+    smooth_launch_and_stop(.15);
+    smooth_launch_and_stop(.20);
+    smooth_launch_and_stop(.25);
+    smooth_launch_and_stop(.40);
     puts("PASS two wiring profiles, motion, loss of commands and a latched stop on every stalled encoder port");
     return 0;
 }

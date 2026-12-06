@@ -48,14 +48,17 @@ def command_qos():
     return QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                       lifespan=Duration(seconds=COMMAND_TIMEOUT))
 
-def bounded_velocity(axes):
+def bounded_velocity(axes, max_linear=MAX_LINEAR, max_lateral=None):
     x, y, turn = axes
-    scale = MAX_LINEAR / max(MAX_LINEAR, math.hypot(x, y))
+    if max_lateral is not None:
+        y = max(-max_lateral, min(max_lateral, y))
+    scale = max_linear / max(max_linear, math.hypot(x, y))
     return x * scale, y * scale, max(-MAX_ROTATION, min(MAX_ROTATION, turn))
 
 
 class DriveSession:
-    def __init__(self):
+    def __init__(self, max_linear=MAX_LINEAR, max_lateral=None):
+        self.max_linear, self.max_lateral = max_linear, max_lateral
         self.encoder_at = None
         self.command_at = None
         self.ready = False
@@ -95,13 +98,14 @@ class DriveSession:
             return
         if not self.owner and any(axes):
             return
-        self.velocity = bounded_velocity(axes)
+        self.velocity = bounded_velocity(axes, self.max_linear, self.max_lateral)
         self.owner, self.sequence, self.command_at = sender, seq, now
         self.reason = "active"
 
     def status(self):
         return {"ready": self.ready, "lease": self.lease, "owner": self.owner,
-                "moving": self.velocity != STOP, "reason": self.reason}
+                "moving": self.velocity != STOP, "reason": self.reason,
+                "max_linear": self.max_linear, "max_lateral": self.max_lateral or self.max_linear}
 
 
 def probe_board(port):
@@ -140,7 +144,7 @@ def run_board(args):
         print(f"Cannot open Yahboom controller: {exc}", file=sys.stderr)
         return 1
 
-    controller = DriveSession()
+    controller = DriveSession(.25, .12) if micro_backend or args.simulate else DriveSession()
     pending = None
     node = microros_node = None
     stopped = False

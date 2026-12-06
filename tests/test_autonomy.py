@@ -11,6 +11,14 @@ from lyo_robot.yahboom import STOP
 
 
 class AutonomyTests(unittest.TestCase):
+    def test_lidar_offset_changes_front_and_rear_clearance(self):
+        scan = SimpleNamespace(range_min=.1, range_max=6., angle_min=0.,
+                               angle_increment=pi, ranges=[.25, .25])
+        front, _, rear, _ = sectors(scan, x=.06)
+        self.assertAlmostEqual(front, .31)
+        self.assertAlmostEqual(rear, .19)
+        self.assertEqual(guard_velocity((-.05, 0., 0.), sectors(scan, x=.06)), STOP)
+
     def test_empty_scan_does_not_allow_movement_and_yaw_rotates_sectors(self):
         scan = SimpleNamespace(range_min=.1, range_max=6., angle_min=0., angle_increment=pi / 2,
                                ranges=[0., 0., 0., 0.])

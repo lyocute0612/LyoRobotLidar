@@ -22,12 +22,12 @@ GROUP_CONTROLS = {
 
 PAGE_TITLES = {
     "camera": "Camera Orbbec", "map2d": "Bản đồ 2D", "map3d": "Bản đồ 3D",
-    "archive": "Bản đồ đã lưu", "plan": "Tính đường", "drive": "Điều khiển thử",
+    "archive": "Bản đồ đã lưu", "plan": "Tính đường", "drive": "Camera và lái xe",
 }
 
 TOOL_TITLES = {
     "camera": "Thông số camera", "map2d": "Phiên quét 2D", "map3d": "Phiên quét 3D",
-    "archive": "Tệp bản đồ", "plan": "Thiết lập Nav2", "drive": "Điều khiển tại chỗ",
+    "archive": "Tệp bản đồ", "plan": "Thiết lập Nav2", "drive": "Bảng lái",
 }
 
 
@@ -188,6 +188,11 @@ class LayoutMixin:
             if group != "llm":
                 self.page_status.add_named(status, group)
         controls.pack_start(self.page_status, False, False, 0)
+        self.drive_panel = self.drive_controls()
+        self.drive_panel.set_no_show_all(True)
+        for child in self.drive_panel.get_children():
+            child.show_all()
+        controls.pack_start(self.drive_panel, False, False, 0)
         controls.pack_start(self.build_commands(), False, False, 0)
         self.camera_status = self.feedback_label("lyo-camera-tools")
         self.camera_status.set_max_width_chars(28)
@@ -246,7 +251,7 @@ class LayoutMixin:
         self.tabs = {}
         pages = {
             "map": (("map2d", "2D"), ("map3d", "3D"), ("archive", "Đã lưu")),
-            "navigation": (("plan", "Tính đường"), ("drive", "Điều khiển thử")),
+            "navigation": (("plan", "Tính đường"), ("drive", "Camera + lái")),
         }
         for page, entries in pages.items():
             group = styled(Gtk.Box(spacing=4), "lyo-tabs")
@@ -276,12 +281,17 @@ class LayoutMixin:
             actions.pack_start(widget, False, False, 0)
             self.commands.append((widget, modes))
 
+        command(self.button("Lái xe với camera", lambda _: self.change_view("drive"), "suggested-action"), "camera")
         command(self.rows["mapping2d"][1], "map2d")
         command(self.button("Mở tệp bản đồ", self.open_saved_map, "suggested-action"), "archive")
         self.resume_recent = self.button("Mở phiên quét gần nhất", self.open_recent_scan)
         command(self.resume_recent, "map2d", "archive")
         self.save = self.button("Lưu bản đồ 2D", self.save_map)
         command(self.save, "map2d")
+        self.plan_saved_map = self.button("Tính đường với bản đồ này", self.use_saved_map_for_planning,
+                                          "suggested-action")
+        self.plan_saved_map.set_tooltip_text("Dùng bản đồ đã lưu, kết thúc phiên quét và mở AMCL/Nav2 để tính đường.")
+        command(self.plan_saved_map, "map2d", "archive")
         self.new_scan = self.button("Quét bản đồ mới", self.new_map)
         self.new_scan.set_tooltip_text("Lyo sao lưu phiên quét hiện tại trước khi quét mới.")
         command(self.new_scan, "map2d")
@@ -312,6 +322,7 @@ class LayoutMixin:
             dimension = Gtk.Box(spacing=8)
             dimension.pack_start(Gtk.Label(label="Kích thước (m)", xalign=0), True, True, 0)
             dimension.pack_end(self.patrol_size, False, False, 0)
+            dimension.show_all()
             for setting in (self.patrol_shape, dimension, self.patrol_repeat):
                 command(setting, "drive")
             patrol = self.button("Tuần tra theo hình", lambda _: self.select_assist("patrol"))
@@ -382,7 +393,6 @@ class LayoutMixin:
             self.preview.connect(signal, handler)
         self.viewer = styled(Gtk.Stack(vexpand=True), "lyo-viewer")
         self.viewer.add_named(self.preview, "visual")
-        self.viewer.add_named(self.drive_controls(), "drive")
         return self.viewer
 
     def build_chat(self):
@@ -419,6 +429,8 @@ class LayoutMixin:
 
     def toggle_chat(self, toggle):
         visible = toggle.get_active()
+        if visible:
+            self.stop_manual_drive()
         self.tool_panel.set_visible_child_name("chat" if visible else "tasks")
         if visible:
             self.question.grab_focus()
@@ -443,21 +455,27 @@ class LayoutMixin:
         page = next(key for key, (_, _, modes) in PAGES.items() if mode in modes)
         self.page_title.set_text(PAGE_TITLES.get(mode, "Nhận diện"))
         self.tool_title.set_text(TOOL_TITLES.get(mode, "Chế độ nhận diện"))
-        groups = {"map2d": "mapping2d", "map3d": "mapping3d", "plan": "navigation",
-                  "drive": "navigation"}
+        groups = {"map2d": "mapping2d", "map3d": "mapping3d", "plan": "navigation"}
         self.page_status.set_visible_child_name("vision" if page == "vision" else groups.get(mode, "empty"))
         self.mode_tabs.set_visible_child_name(page)
         for key, button in self.page_buttons.items():
             self.select_view_button(button, key == page)
         for key, button in self.tabs.items():
             self.select_view_button(button, key == mode)
-        self.viewer.set_visible_child_name("drive" if mode == "drive" else "visual")
-        self.display_tools.set_visible(mode != "drive")
+        self.viewer.set_visible_child_name("visual")
+        self.drive_panel.set_visible(mode == "drive")
+        self.tool_panel.set_size_request(374 if mode == "drive" else 252, -1)
+        self.display_tools.set_visible(True)
         self.update_visible_commands()
 
     def update_visible_commands(self):
         for widget, modes in self.commands:
             available = widget is not self.resume_recent or bool(self.checkpoint_map)
+            if widget is self.plan_saved_map:
+                path = self.saved_navigation_map()
+                available = path is not None and path.is_file()
+                if available:
+                    widget.set_tooltip_text(f"Dùng {path.name}, kết thúc phiên quét và mở AMCL/Nav2. Xe chưa chạy.")
             widget.set_visible(available and self.mode in modes)
         self.preview_rate.set_visible(bool(self.preview_rate.get_text()))
         self.update_map_details()

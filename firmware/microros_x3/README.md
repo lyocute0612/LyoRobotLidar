@@ -16,15 +16,24 @@ Trái và phải tính theo mũi xe. Chọn sơ đồ tại **LyoRobotLidar → 
 ## Điều khiển và dữ liệu
 
 - Agent trên Pi dùng UART ở **921600 baud**, miền ROS **20**, node `/YB_Car_Node`. Có thể đổi baud và miền trong cấu hình biên dịch.
-- `/cmd_vel` nhận tiến/lùi, trái/phải và xoay. Các giới hạn ban đầu là 0,12 m/s tịnh tiến và 0,35 rad/s xoay.
+- `/cmd_vel` nhận tiến/lùi, trái/phải và xoay. Firmware giới hạn độ lớn vận tốc tịnh tiến ở 0,25 m/s, ngang ở 0,12 m/s và xoay ở 0,35 rad/s. Giới hạn của Lyo và Nav2 được cấu hình riêng.
+- Vòng điều khiển tăng tốc bánh theo thời gian, lọc tốc độ encoder và tăng dần PWM thay cho mức bù PWM cố định 50% của driver mẫu. Lệnh 0 và mất lệnh vẫn đưa PWM về 0 ngay ở vòng điều khiển tiếp theo.
+- Khi bắt đầu quay, bánh chưa đạt 0,015 m/s được trợ lực khởi động ở mức sàn 40% PWM trong cửa sổ 220 ms đầu. PWM vẫn tăng theo giới hạn độ dốc. Trợ lực hết khi bánh đạt tốc độ này hoặc hết cửa sổ, và không được kéo dài do bánh thiếu xung. Khóa encoder và thời hạn mất lệnh vẫn được kiểm tra trước khi xuất PWM. Ở dải tốc độ bánh dưới 0,12 m/s, hệ số phản hồi tốc độ và tích phân tăng dần để bù tải. Các hệ số dải từ 0,12 m/s trở lên giữ theo cấu hình tốc độ đã có. Kết quả thử trên giá kê cần được đối chiếu thêm dưới tải trên sàn.
 - `/odom_raw` dùng frame `odom_frame` và `base_footprint`. `/wheel_encoders` xuất bốn số đếm tích lũy có dấu theo thứ tự **trước trái, sau trái, trước phải, sau phải**. Sau khi khởi động lại, số đếm và pose tính từ mốc mới.
 - `/wheel_encoder_ports` xuất số xung tích lũy theo đúng thứ tự giắc **M1, M2, M3, M4**, giữ dấu đọc từ mỗi cổng. Lyo dùng dữ liệu này trong bảng lái.
 - `/encoder_fault_ports` báo các cổng thiếu xung khi bánh được yêu cầu quay. Bit 0 là M1, bit 1 là M2, bit 2 là M3 và bit 3 là M4.
-- `/imu`, `/battery`, `/beep`, `/servo_s1` và `/servo_s2` theo tên topic của bo gốc. LiDAR S2 tiếp tục nối USB vào Pi và chạy driver riêng. ROS 2 nhận `/scan` từ driver đó. Firmware thử chỉ có đường truyền MicroROS nối tiếp và cấu hình qua ESP-IDF.
+- `/microros_health` xuất sáu số theo thứ tự nguyên nhân reset ESP-IDF, thời gian chạy (ms), trạng thái IMU (`0` đang khởi tạo, `1` sẵn sàng, `-1` lỗi), số lỗi executor, số lần đồng bộ giờ thất bại và lý do firmware chủ động reset trước đó (`0` không có, `1` khởi tạo ROS, `2` executor, `3` đồng bộ giờ).
+- `/imu`, `/battery`, `/beep`, `/servo_s1` và `/servo_s2` theo tên topic của bo gốc. `/battery` gửi điện áp ước tính ở độ phân giải 0,1 V khoảng 20 lần/giây. LiDAR S2 tiếp tục nối USB vào Pi và chạy driver riêng. ROS 2 nhận `/scan` từ driver đó. Firmware thử chỉ có đường truyền MicroROS nối tiếp và cấu hình qua ESP-IDF.
+- IMU lấy mẫu ở 100 Hz. Firmware chờ IMU báo sẵn sàng, đọc FIFO mỗi 5 ms và phát gia tốc theo m/s², tốc độ góc theo rad/s. Đường I²C dùng GPIO open-drain với thời hạn chờ và khôi phục bus khi SDA bị giữ thấp, tránh lỗi watchdog trong bộ xử lý ngắt I²C của ESP-IDF 5.1. Watchdog vẫn hoạt động.
+- Lỗi executor hoặc đồng bộ giờ thu hồi lệnh lái. Firmware thử lại các lỗi ngắn trước khi khởi động lại bo vì lỗi kéo dài.
+- Bộ đếm phần cứng lọc xung ngắn dưới 10 µs. Các số đếm trên `/wheel_encoder_ports` vẫn phản ánh các xung hợp lệ, kể cả khi bánh quay bằng tay lúc khóa lái.
 - Vòng điều khiển động cơ chạy độc lập với Agent. Mất lệnh 250 ms, giá trị không hữu hạn hoặc xung vượt giới hạn làm PWM về 0. Sau khi nhả khóa do lỗi, cần có lệnh 0 mới trước khi chạy lại.
-- Nếu một bánh đáng lẽ đã tạo ít nhất bốn xung nhưng số đếm giữ nguyên ít nhất 350 ms, firmware ngắt PWM cả bốn bánh và giữ khóa lái tới lần khởi động bo tiếp theo. Kiểm tra cổng báo lỗi trước khi khởi động lại.
+- Cờ `/encoder_fault_ports` có nghĩa bánh bị kẹt **hoặc** thiếu phản hồi; riêng cờ này không xác định được encoder hỏng. Phải có ít nhất hai xung tiến triển theo chiều lệnh mới xóa bộ đếm khựng; nhiễu qua lại một xung không che được bánh kẹt. Ngưỡng kỳ vọng bốn xung được tính từ tốc độ bánh đã qua giới hạn tăng tốc.
+- Với tốc độ bánh từ 0,12 m/s, thời hạn không tiến triển vẫn là 350 ms. Ở dải 0,05–0,12 m/s, thời gian chờ tăng dần, tối đa 550 ms khi chạy bò, để chịu một lần tăng tải ngắn. Khi không tiến triển quá 200 ms, vòng điều khiển ngừng cộng tích phân dương để tránh tích lực khi bánh kẹt. Kẹt quá thời hạn vẫn ngắt cả bốn PWM và giữ khóa tới lần khởi động lại bo. Mất lệnh vẫn dừng sau 250 ms, không phụ thuộc khoảng chờ này.
 
 Giá trị ban đầu là **1.320 xung/vòng** theo encoder 11 vạch và hộp số 1:30 của động cơ 520, đường kính bánh **80 mm** và bán kính động học **180 mm**. Xác nhận nhãn động cơ, số xung, kích thước và dấu encoder trên xe trước khi hiệu chuẩn. [Thông số động cơ Yahboom](https://www.yahboom.net/study/MD520/14105/)
+
+Bản chỉnh khởi động đã thử trên xe ngày 04/12/2026. Bốn bánh quay riêng hai chiều ở PWM 18% khi kê cao. Với bản chỉnh cuối, sáu nhịp ngắn tiến, lùi, ngang trái/phải và xoay trái/phải trên sàn đều có xung đúng chiều, dừng ổn định và mặt nạ lỗi bằng 0. Quãng đường từ odometry trong các nhịp tịnh tiến khoảng 4,3–6,2 cm; hai nhịp xoay khoảng +13,6° và −12,8°. Đây là số đo từ encoder, cần đối chiếu mốc thực tế để xác nhận độ chính xác và thử thêm khi đi dài hơn trước khi tự lái.
 
 ## Biên dịch trên Ubuntu
 
@@ -52,5 +61,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
 ```
 
 Bài thử dùng vòng điều khiển C của firmware với mô hình động cơ và xung encoder trên Ubuntu. Các trường hợp gồm tiến/lùi, trái/phải, xoay hai chiều, hai sơ đồ dây, tràn bộ đếm, encoder đảo dấu, lệnh không hợp lệ và dừng khi mất lệnh.
+
+Bài thử tải tạm thời cho M2 bao gồm khựng 400 ms rồi có xung trở lại ở 5 cm/s, kẹt kéo dài, nhiễu một xung qua lại, dừng trong lúc đang chờ xung và giữ ngưỡng dừng cũ ở 15 cm/s. Đây là kiểm tra logic với xung mô phỏng, chưa xác nhận khả năng vượt gờ thật. Bản chỉnh ngày 06/12/2026 đã biên dịch, **chưa nạp lên bo**.
 
 Biên dịch và mô phỏng xác nhận logic phần mềm. UART, cổng động cơ, cảm biến, hệ số và khả năng dừng vẫn cần đo trên bo và xe thật trước khi sử dụng firmware này.

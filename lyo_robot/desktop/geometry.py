@@ -57,16 +57,20 @@ def map_pixels(message):
     return pixels.astype(np.uint8).tobytes()
 
 
-def sample_cloud(message, limit=7000):
+def sample_cloud(message, limit=120000):
     import numpy as np
-    from sensor_msgs_py.point_cloud2 import read_points
+    from sensor_msgs_py.point_cloud2 import dtype_from_fields
 
     names = {field.name for field in message.fields}
     if not {"x", "y", "z"} <= names:
         return 0, None, None
     packed_color = next((name for name in ("rgb", "rgba") if name in names), None)
-    fields = ("x", "y", "z", packed_color) if packed_color else ("x", "y", "z")
-    points = read_points(message, field_names=fields)
+    # Respect organized-cloud row padding and byte order without modifying the
+    # ROS message. FLOAT32 RGB is a bit field, never a numeric float conversion.
+    dtype = dtype_from_fields(message.fields, point_step=message.point_step)
+    dtype = dtype.newbyteorder(">" if message.is_bigendian else "<")
+    points = np.ndarray((message.height, message.width), dtype=dtype, buffer=message.data,
+                        strides=(message.row_step, message.point_step)).reshape(-1)
     xyz = np.column_stack((points["x"], points["y"], points["z"]))
     indexes = np.flatnonzero(np.isfinite(xyz).all(axis=1))
     count = len(indexes)
@@ -75,9 +79,9 @@ def sample_cloud(message, limit=7000):
     indexes = indexes[::max(1, math.ceil(count / limit))]
     colors = np.broadcast_to((0.25, 0.85, 0.75), (len(indexes), 3))
     if packed_color:
-        rgb = np.ascontiguousarray(points[packed_color][indexes]).view(np.uint32)
+        packed = points[packed_color][indexes]
+        rgb = packed.astype(packed.dtype.newbyteorder("="), copy=False).view(np.uint32)
         colors = np.column_stack(((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)) / 255
-        colors = np.clip(colors * 0.82 + (0.12, 0.18, 0.21), 0, 1)
     return count, xyz[indexes], colors
 
 
@@ -91,6 +95,31 @@ def project_cloud(points, yaw, pitch):
     vertical = math.sin(pitch) * forward + math.cos(pitch) * z
     depth = math.cos(pitch) * forward - math.sin(pitch) * z
     return horizontal, vertical, np.argsort(depth)
+
+
+def cloud_pixels(points, colors, rotation, width, height, scale, offset=(0., 0.)):
+    """Rasterize RGB splats with occlusion; return native Cairo ARGB32 pixels."""
+    import numpy as np
+
+    x, y, order = project_cloud(points, *rotation)
+    x = x * scale + width / 2 + offset[0]
+    y = height / 2 + offset[1] - y * scale
+    visible = np.isfinite(x) & np.isfinite(y) & (x >= -2) & (x < width+2) & (y >= -2) & (y < height+2)
+    order = order[visible[order]]
+    x, y = np.rint(x[order]).astype(int), np.rint(y[order]).astype(int)
+    winners = np.full((height, width), -1, dtype=np.int32)
+    ranks = np.arange(len(order), dtype=np.int32)
+    # Small 3x3 splats fill sampling gaps without joining separate surfaces.
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            u, v = x+dx, y+dy
+            valid = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+            np.maximum.at(winners.ravel(), v[valid] * width + u[valid], ranks[valid])
+    pixels = np.zeros((height, width), dtype=np.uint32)
+    occupied = winners >= 0
+    rgb = np.rint(np.clip(colors[order[winners[occupied]]], 0, 1) * 255).astype(np.uint32)
+    pixels[occupied] = (0xff000000 | rgb[:, 0] << 16 | rgb[:, 1] << 8 | rgb[:, 2])
+    return pixels
 
 
 def preview_paths(mode, observation, width, height):

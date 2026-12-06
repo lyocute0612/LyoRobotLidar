@@ -3,7 +3,7 @@
 from math import degrees, isfinite, radians, remainder, tau
 from time import monotonic
 
-from .microros import SERVO_LIMITS, SIM_BOARD
+from .microros import ENCODER_PORTS_TOPIC, SERVO_LIMITS, SIM_BOARD
 from .yahboom import STOP
 
 
@@ -37,7 +37,7 @@ class MicroRosSimulation:
         from nav_msgs.msg import Odometry
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Imu, JointState, LaserScan
-        from std_msgs.msg import Int32, UInt16, UInt16MultiArray
+        from std_msgs.msg import Int32, Int64MultiArray, UInt16, UInt16MultiArray
         from std_srvs.srv import SetBool, Trigger
 
         self.node, self.room = node, room
@@ -50,10 +50,14 @@ class MicroRosSimulation:
         self.yaw = room.yaw
         self.raw, self.filtered, self.battery_msg = Imu, Imu, UInt16
         self.odom_msg, self.status_msg, self.joint_msg = Odometry, UInt16MultiArray, JointState
+        self.encoder_msg = Int64MultiArray
+        self.encoder_origin = tuple(room.counts)
         self.battery = node.create_publisher(UInt16, "/battery", 1)
         self.imu = node.create_publisher(Imu, "/imu", 5)
         self.imu_filtered = node.create_publisher(Imu, "/imu/data", qos_profile_sensor_data)
         self.odom = node.create_publisher(Odometry, "/odom_raw", 5)
+        self.encoder_ports = node.create_publisher(Int64MultiArray, f"/{ENCODER_PORTS_TOPIC}", qos_profile_sensor_data)
+        self.encoder_fault = node.create_publisher(UInt16, "/encoder_fault_ports", qos_profile_sensor_data)
         self.scan = node.create_publisher(LaserScan, "/scan", 2)
         self.status = node.create_publisher(UInt16MultiArray, f"{SIM_BOARD}/state", qos_profile_sensor_data)
         self.joints = node.create_publisher(JointState, "/joint_states", qos_profile_sensor_data)
@@ -120,6 +124,7 @@ class MicroRosSimulation:
         self.skip_until = self.start_at + 1.
         self.io.restore_outputs()
         self.clear_motion()
+        self.encoder_origin = tuple(self.room.counts)
         response.success = True
         return response
 
@@ -149,6 +154,9 @@ class MicroRosSimulation:
             msg = room_odometry(self.odom_msg, self.room, self.node.get_clock().now().to_msg(),
                                 "odom_frame", "base_footprint", self.room.yaw)
             self.odom.publish(msg)
+            counts = [round(count - origin) for count, origin in zip(self.room.counts, self.encoder_origin)]
+            self.encoder_ports.publish(self.encoder_msg(data=counts))
+            self.encoder_fault.publish(self.battery_msg(data=0))
 
     def publish_imu(self):
         from math import cos, sin

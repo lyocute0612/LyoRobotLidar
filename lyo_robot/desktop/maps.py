@@ -33,12 +33,83 @@ class MapFilesMixin:
         return Path(selected) if selected else None
 
     def select_map(self, _):
+        if self.map_plan_pending:
+            self.notice.set_text("Đang chuyển bản đồ vừa lưu sang tính đường…")
+            return
         path = self.choose_saved_map("Chọn bản đồ Nav2 (.yaml)")
         if path:
             self.map_path = path
             self.map_name.set_text(path.name)
             self.map_name.set_tooltip_text(str(path))
             self.notice.set_text("Khởi động lại nhóm AMCL và Nav2 để nạp bản đồ đã chọn.")
+
+    def saved_navigation_map(self):
+        return self.opened_map if self.mode == "archive" else self.last_saved_map
+
+    def use_saved_map_for_planning(self, _):
+        if self.closing or self.new_map_phase or self.map_plan_pending:
+            return
+        path = self.saved_navigation_map()
+        if path is None or not path.is_file():
+            self.notice.set_text("Lưu hoặc mở một bản đồ 2D trước khi chuyển sang tính đường.")
+            return
+        normal = set(self.node.get_node_names())
+        # Recently stopped jobs may remain in DDS discovery briefly. Wait for
+        # those endpoints in the transition rather than calling them external.
+        now = monotonic()
+        if any(not self.runtime.owned(group) and self.external(group, normal)
+               and now - self.map_stop_times.get(group, -100.) > 25.
+               for group in ("mapping2d", "navigation")):
+            self.notice.set_text("Dừng phiên quét hoặc Nav2 đang chạy ngoài Lyo trước khi chuyển bản đồ.")
+            return
+        # Reuse the archive reader to validate both YAML and its image before
+        # ending a live session. A missing or damaged map leaves SLAM running.
+        if not self.load_saved_map(path):
+            return
+        self.stop_manual_drive()
+        self.map_path = path
+        self.map_name.set_text(path.name)
+        self.map_name.set_tooltip_text(str(path))
+        self.plan_points.clear()
+        self.plan_path.clear()
+        self.plan_pending = False
+        self.plan_generation += 1
+        self.plan_status = ""
+        self.amcl_pose = self.pose_tool = self.pose_drag = None
+        self.last.pop("amcl", None)
+        if self.nav_drive_available:
+            self.nav_position_set_at = None
+        self.grids["plan"] = self.grids["archive"]
+        self.map_zoom["plan"] = 1.0
+        self.map_pan["plan"] = (0., 0.)
+        self.map_plan_pending = path, monotonic() + 25.
+        self.stop_running_groups("navigation")
+        # This action explicitly finishes mapping using the saved snapshot.
+        self.stop_running_groups("mapping2d")
+        self.change_view("plan")
+        self.notice.set_text(f"Đang mở {path.name} để tính đường…")
+        self.refresh()
+        GLib.timeout_add(150, self.advance_saved_map_planning)
+
+    def advance_saved_map_planning(self):
+        pending = self.map_plan_pending
+        if pending is None or self.closing:
+            self.map_plan_pending = None
+            return False
+        path, deadline = pending
+        if monotonic() >= deadline:
+            self.map_plan_pending = None
+            self.notice.set_text("Chưa dừng xong phiên cũ. Bấm Chạy Nav2 khi phiên cũ đã dừng.")
+            return False
+        normal = set(self.node.get_node_names())
+        if any(self.runtime.owned(group) or self.external(group, normal)
+               for group in ("mapping2d", "navigation")):
+            return True
+        self.map_plan_pending = None
+        self.start_group("navigation")
+        if self.runtime.owned("navigation"):
+            self.notice.set_text(f"Đã dùng {path.name}. Chờ Nav2 sẵn sàng rồi đặt vị trí AMCL và chọn đích.")
+        return False
 
     def open_saved_map(self, _):
         path = self.choose_saved_map("Mở bản đồ đã lưu")
@@ -155,6 +226,7 @@ class MapFilesMixin:
             path = Path(text) if ok else None
             if path and path.is_file():
                 self.checkpoint_map = path
+                self.last_saved_map = path
                 self.notice.set_text("Đã tự lưu phiên quét 2D gần nhất.")
                 stop = True
             else:
@@ -189,6 +261,7 @@ class MapFilesMixin:
             self.notice.set_text("SLAM 2D chưa khởi động được. Xem Nhật ký hoặc bấm Thử lại.")
             return
         self.grids.pop("map2d", None)
+        self.last_saved_map = None
         self.last.pop("map", None)
         self.new_map_after = self.node.get_clock().now().nanoseconds
         if changing or continuation:
@@ -240,7 +313,10 @@ class MapFilesMixin:
 
                 def saved(ok, text):
                     self.new_map_phase = None
-                    self.notice.set_text(f"Đã lưu {target}.yaml cùng dữ liệu quét tiếp." if ok else text)
+                    if ok:
+                        self.last_saved_map = Path(f"{target}.yaml")
+                    self.notice.set_text(f"Đã lưu {target.name}.yaml. Bạn có thể chuyển sang tính đường." if ok else text)
+                    self.refresh()
 
                 self.background(self.runtime.command("map-save", "save-scan", target), 35, saved)
         dialog.destroy()
@@ -286,6 +362,7 @@ class MapFilesMixin:
             return
         self.runtime.saved_3d_map = path
         self.cloud = None
+        self.dense_cloud_at = -100.
         self.start_group("mapping3d")
         self.preview.queue_draw()
 

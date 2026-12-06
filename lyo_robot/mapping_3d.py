@@ -9,8 +9,27 @@ import sqlite3
 import subprocess
 import tempfile
 
-from .ros_runtime import ros
+from .ros_runtime import ros, write_yaml
 from .topics import CAMERA_INFO, DEPTH, LOCAL_DEPTH, LOCAL_INFO, LOCAL_RGB, RGB
+
+
+def run_color_cloud(state):
+    """Rebuild display clouds from RGB-D, including maps with coarse cached grids.
+
+    RTAB-Map's map_assembler owns its cache and applies optimized graph poses;
+    it never changes the SLAM database or the navigation occupancy grid.
+    """
+    params = write_yaml(state, "color-cloud.yaml", {"/**": {"ros__parameters": {
+        "regenerate_local_grids": True, "rtabmap": "/x3_rgbd/rtabmap",
+        "Grid/3D": "true", "Grid/FromDepth": "true", "Grid/CellSize": "0.02",
+        "Grid/DepthDecimation": "2", "Grid/RangeMin": "0.15", "Grid/RangeMax": "4.0",
+        "Grid/NormalsSegmentation": "false", "Grid/MaxGroundHeight": "0.0",
+        "Grid/MaxObstacleHeight": "0.0", "cloud_output_voxelized": True,
+    }}})
+    command = ros("run", "rtabmap_util", "map_assembler", "--ros-args", "--params-file", params,
+                  "-r", "__ns:=/x3_color", "-r", "mapData:=/x3_rgbd/mapData",
+                  "-r", "cloud_map:=/x3_rgbd/cloud_rgb")
+    os.execvp(command[0], command)
 
 # RTAB-Map 0.23.14 can choose an archived, negative-weight node for a loop
 # closure. Its original addLink inserts the edge and then aborts. Reject only

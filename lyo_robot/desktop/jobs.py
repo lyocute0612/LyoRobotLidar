@@ -63,6 +63,8 @@ class DesktopJobs:
         if group == "board-odom":
             mount = ("--laser-mount", *self.laser_mount) if self.laser_mount else ()
             return {"board-odom": self.command("board-odom", "microros-odom", *mount)}
+        if group == "drive-connector":
+            return {"drive-connector": self.command("drive-connector", "drive-board", "--microros")}
         if group == "mapping2d":
             return {"slam": self.command("slam", "slam", "--scan-topic", STABLE_SCAN,
                                          "--base-frame", self.base_frame)}
@@ -71,6 +73,7 @@ class DesktopJobs:
             options = ("--localization",) if self.saved_3d_map else ()
             return {
                 "rgbd-local": self.command("rgbd-local", "rgbd-local"),
+                "rgbd-cloud": self.command("rgbd-cloud", "rgbd-map-cloud"),
                 "rtabmap": self.command("rtabmap", "rtabmap", "--orb", "--raw-rgbd", "--database",
                                         database, *options),
             }

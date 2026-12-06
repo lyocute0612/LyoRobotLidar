@@ -4,6 +4,7 @@ from math import cos, hypot, isfinite, sin
 from time import monotonic_ns
 
 from .microros import BOARD_NODE, board_namespace
+from .microros_calibration import CalibratedOdometry, calibration_path, load_odometry_scales
 from .ros_runtime import LiveSensorClock, spin, stamp_ns
 
 MICROROS_BASE = "base_footprint"
@@ -42,21 +43,34 @@ def run_microros_odom(args):
     namespace = board_namespace(args.namespace)
     prefix = namespace.rstrip("/")
     source = f"{prefix}/odom_raw"
+    path = calibration_path()
+    scales = load_odometry_scales(path) if not prefix else None
     rclpy.init()
     node = rclpy.create_node(NODE_NAME)
     publisher = tf = static_tf = None
     graph_ok = False
     last_stamp = 0
     clock = LiveSensorClock()
+    calibration = None
+    endpoint = None
+    if scales is not None:
+        node.get_logger().info(f"Using odometry calibration from {path}: {scales}")
 
     def check_graph():
-        nonlocal graph_ok, publisher
+        nonlocal graph_ok, publisher, endpoint, calibration, last_stamp, clock
         feeds = node.get_publishers_info_by_topic(source)
         others = node.get_publishers_info_by_topic("/odom")
         conflict = len(others) > int(publisher is not None) or any(
             (ep.node_name, ep.node_namespace) != (NODE_NAME, "/") for ep in others)
         graph_ok = (len(feeds) == 1 and (feeds[0].node_name, feeds[0].node_namespace)
                     == (BOARD_NODE, namespace) and not conflict)
+        if graph_ok:
+            current = tuple(feeds[0].endpoint_gid)
+            if current != endpoint:
+                endpoint = current
+                last_stamp = 0
+                clock = LiveSensorClock()
+                calibration = CalibratedOdometry(scales) if scales is not None else None
         if not graph_ok and publisher is not None:
             node.destroy_publisher(publisher)
             publisher = None
@@ -72,6 +86,8 @@ def run_microros_odom(args):
         if output is None or stamp_ns(output.header) == last_stamp:
             return
         last_stamp = stamp_ns(output.header)
+        if calibration is not None:
+            calibration.apply(output)
         if publisher is None:
             publisher = node.create_publisher(Odometry, "/odom", 8)
         if tf is None:

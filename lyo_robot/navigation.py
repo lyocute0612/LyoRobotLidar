@@ -46,12 +46,15 @@ def navigation(args, state):
             controller["progress_checker"]["required_movement_radius"] = .12
             controller["general_goal_checker"]["xy_goal_tolerance"] = .17
             controller["FollowPath"].update(max_vel_x=linear_limit, min_vel_y=-.08, max_vel_y=.08,
+                                            acc_lim_y=.5, decel_lim_y=-.5,
                                             max_speed_xy=linear_limit, max_vel_theta=MAX_ROTATION,
                                             xy_goal_tolerance=.14, trans_stopped_velocity=.02, vy_samples=9)
             config["velocity_smoother"]["ros__parameters"].update(
                 max_velocity=[linear_limit, .08, MAX_ROTATION],
                 min_velocity=[-linear_limit, -.08, -MAX_ROTATION],
                 velocity_timeout=.25,
+                max_accel=[.5, .5, 1.],
+                max_decel=[-.5, -.5, -1.],
             )
         if args.initial_pose:
             x, y, yaw = args.initial_pose

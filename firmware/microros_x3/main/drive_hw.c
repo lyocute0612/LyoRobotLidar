@@ -33,6 +33,7 @@ typedef struct {
     Twist2D velocity;
     int64_t received_us;
     unsigned generation;
+    unsigned revoke_generation;
     bool revoke;
 } Command;
 
@@ -55,6 +56,7 @@ static void drive_task(void *unused)
     TickType_t deadline = xTaskGetTickCount();
     int64_t previous = esp_timer_get_time();
     unsigned generation = 0;
+    unsigned revoke_generation = 0;
     bool idle = true;
     for (;;) {
         int32_t raw[WHEEL_COUNT];
@@ -66,16 +68,17 @@ static void drive_task(void *unused)
         const Command message = pending;
         portEXIT_CRITICAL(&lock);
         if (generation != message.generation) {
-            if (message.revoke) {
+            if (revoke_generation != message.revoke_generation || message.revoke) {
                 drive_revoke(&drive);
             } else {
                 drive_command(&drive, message.velocity, message.received_us);
             }
             generation = message.generation;
+            revoke_generation = message.revoke_generation;
         }
 
         int pwm[WHEEL_COUNT];
-        drive_step(&drive, raw, (now - previous) / 1000000., now, PWM_MOTOR_MAX_VALUE / 2, pwm);
+        drive_step(&drive, raw, (now - previous) / 1000000., now, PWM_MOTOR_DUTY_TICK_MAX * 3 / 4, pwm);
         previous = now;
         if (pwm[0] || pwm[1] || pwm[2] || pwm[3]) {
             PwmMotor_Set_Speed_All(pwm[0], pwm[1], pwm[2], pwm[3]);
@@ -110,7 +113,9 @@ void drive_hw_command(Twist2D velocity, bool revoke)
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&lock);
     pending = (Command){.velocity = velocity, .received_us = now,
-                        .generation = pending.generation + 1, .revoke = revoke};
+                        .generation = pending.generation + 1,
+                        .revoke_generation = pending.revoke_generation + (revoke ? 1 : 0),
+                        .revoke = revoke};
     portEXIT_CRITICAL(&lock);
 }
 

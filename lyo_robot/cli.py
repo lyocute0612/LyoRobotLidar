@@ -76,7 +76,7 @@ from .microros import check_microros, probe_microros
 from .lidar import lidar, odometry, stable_scan
 from .llm import LLM_MODEL, llm
 from .mapping_2d import archive_live_map, save_live_scan, save_map_command, slam
-from .mapping_3d import run_rtabmap
+from .mapping_3d import run_color_cloud, run_rtabmap
 from .navigation import navigation, navigation_relay
 from .ros_runtime import LAUNCHER_PATH, configure, ros, supervise
 from .simulation import SIM_DOMAIN, SIM_NAV_DOMAIN
@@ -133,6 +133,14 @@ def arguments():
     check = modes.add_parser("microros-check", help="Check the ESP32 MicroROS board's ROS interfaces and telemetry.")
     check.add_argument("--seconds", type=positive_number, default=8)
     check.add_argument("--namespace", default="")
+    check.add_argument("--observe", action="store_true", help="Observe the full period and report encoder and odometry deltas.")
+    check.add_argument("--require-encoders", action="store_true", help="Require healthy physical M1-M4 feedback.")
+    calibration = modes.add_parser("microros-calibrate", help="Calculate encoder and odometry calibration from measured values offline.")
+    calibration.add_argument("--ticks", nargs=5, metavar=("TURNS", "M1", "M2", "M3", "M4"),
+                             help="Equal wheel turns and signed count changes ordered by physical port.")
+    for option, unit in (("forward", "metres"), ("lateral", "metres"), ("yaw", "degrees")):
+        calibration.add_argument(f"--{option}", type=float, nargs=2, action="append", metavar=("ACTUAL", "ODOM"),
+                                 help=f"Measured and odometry movement in {unit}; repeat for multiple runs.")
     board_odom = modes.add_parser("microros-odom", help="Convert live MicroROS odometry to /odom on this computer.")
     board_odom.add_argument("--namespace", default="")
     board_odom.add_argument("--laser-mount", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"))
@@ -143,6 +151,7 @@ def arguments():
     modes.add_parser("camera", help="Start Astra and the paired compressed RGB-D bridge.")
     modes.add_parser("bridge", help="Compress and synchronize a running Astra camera.")
     modes.add_parser("rgbd-local", help="Decode paired RGB-D input for workstation mapping.")
+    modes.add_parser("rgbd-map-cloud", help="Assemble a dense RGB display map from the RTAB-Map graph.")
     qr_file = modes.add_parser("make-qr", help="Save a QR code as a PNG image.")
     qr_file.add_argument("output", type=Path)
     qr_file.add_argument("text")
@@ -264,6 +273,8 @@ def arguments():
         if args.posegraph and (not all(map(math.isfinite, args.start_pose)) or not all(
                 Path(f"{args.posegraph}.{suffix}").is_file() for suffix in ("posegraph", "data"))):
             parser.error("slam needs readable posegraph/data files and a finite start pose")
+    if args.mode == "microros-calibrate" and not any((args.ticks, args.forward, args.lateral, args.yaw)):
+        parser.error("microros-calibrate needs --ticks, --forward, --lateral or --yaw")
     if args.mode in VISION_MODES and args.output and not args.image_file:
         parser.error("--output requires --image-file")
     if args.mode == "kcf":
@@ -307,6 +318,15 @@ def main():
         return desktop_app(work, state, args.domain, args.drive_mode, args.simulate_world,
                            args.sim_image.resolve() if args.sim_image else None,
                            odom_source=odom_source, laser_mount=args.laser_mount)
+    if args.mode == "microros-calibrate":
+        from .microros_calibration import calibration_report
+
+        try:
+            print(calibration_report(args))
+        except (ValueError, OverflowError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        return 0
     state = configure(args)
     if args.mode == "make-qr":
         from .vision.qr import write_qr
@@ -324,7 +344,8 @@ def main():
 
         return run_config_sim()
     if args.mode == "microros-check":
-        return check_microros(args.seconds, args.namespace)
+        return check_microros(args.seconds, args.namespace, observe=args.observe,
+                              require_encoders=args.require_encoders)
     if args.mode == "microros-odom":
         from .microros_odometry import run_microros_odom
 
@@ -348,6 +369,8 @@ def main():
         return navigation_relay(args)
     if args.mode == "rgbd-local":
         return local_rgbd()
+    if args.mode == "rgbd-map-cloud":
+        return run_color_cloud(state)
     if args.mode == "bridge":
         return bridge()
     if args.mode == "yolo":

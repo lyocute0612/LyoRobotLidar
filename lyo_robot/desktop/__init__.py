@@ -19,7 +19,7 @@ DESKTOP_VIEWS = {
     "qr": "Đọc mã QR", "kcf": "Theo dõi KCF", "hands": "Bàn tay",
     "face": "Khuôn mặt", "pose": "Tư thế", "yolo": "Vật thể YOLO",
     "map2d": "Bản đồ 2D trực tiếp", "map3d": "Bản đồ 3D",
-    "plan": "Thử tính đường Nav2", "archive": "Bản đồ đã lưu", "drive": "Thử bảng điều khiển",
+    "plan": "Thử tính đường Nav2", "archive": "Bản đồ đã lưu", "drive": "Camera và lái xe",
 }
 
 MAP_VIEWS = ("map2d", "map3d", "plan", "archive")

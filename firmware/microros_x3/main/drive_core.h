@@ -21,8 +21,10 @@ typedef struct {
     DriveConfig config;
     int32_t raw_counts[WHEEL_COUNT];
     int64_t wheel_counts[WHEEL_COUNT];
-    double duty[WHEEL_COUNT], last_error[WHEEL_COUNT], older_error[WHEEL_COUNT];
+    double duty[WHEEL_COUNT], integral[WHEEL_COUNT], setpoint[WHEEL_COUNT], filtered_speed[WHEEL_COUNT];
     double expected_ticks[WHEEL_COUNT], still_seconds[WHEEL_COUNT];
+    double progress_ticks[WHEEL_COUNT];
+    double startup_seconds[WHEEL_COUNT];
     unsigned int reversed[WHEEL_COUNT];
     uint16_t encoder_fault_ports;
     Twist2D pose, measured, desired;

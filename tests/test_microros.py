@@ -1,6 +1,6 @@
 """Check MicroROS USB framing, virtual board outputs and wheel speed regulation."""
 
-from math import isinf, pi
+from math import cos, isinf, pi, remainder, sin, tau
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -8,6 +8,7 @@ from xml.etree import ElementTree as xml
 import unittest
 
 from lyo_robot.microros import VERSION_REQUEST, fault_ports, unpack_version
+from lyo_robot.microros_calibration import CalibratedOdometry, PoseMeasurement, calibration_report, odometry_scale
 from lyo_robot.microros_config_sim import ConfigBoard, frame
 from lyo_robot.microros_odometry import normalize_odom
 from lyo_robot.microros_sim import Peripherals
@@ -81,6 +82,25 @@ class PeripheralsTests(unittest.TestCase):
 
 
 class SensorTests(unittest.TestCase):
+    def test_odometry_calibration_scales_lateral_motion_in_body_frame(self):
+        def sample(x, y, angle):
+            return NS(
+                pose=NS(pose=NS(position=NS(x=x, y=y), orientation=NS(
+                    x=0., y=0., z=sin(angle / 2), w=cos(angle / 2))), covariance=[1.] * 36),
+                twist=NS(twist=NS(linear=NS(x=1., y=1.), angular=NS(z=1.)), covariance=[1.] * 36),
+            )
+
+        calibration = CalibratedOdometry((1., 1.04, 1.))
+        calibration.apply(sample(0., 0., 0.))
+        calibration.apply(sample(0., 0., pi / 2))
+        motion = sample(-1., 0., pi / 2)
+        calibration.apply(motion)
+        self.assertAlmostEqual(motion.pose.pose.position.x, -1.04)
+        self.assertAlmostEqual(motion.pose.pose.position.y, 0.)
+        self.assertAlmostEqual(motion.twist.twist.linear.x, 1.)
+        self.assertAlmostEqual(motion.twist.twist.linear.y, 1.04)
+        self.assertAlmostEqual(motion.twist.covariance[7], 1.04 ** 2)
+
     def test_laser_mount_profile_round_trip_and_validation(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "laser-mount.json"
@@ -99,7 +119,31 @@ class SensorTests(unittest.TestCase):
     def test_encoder_mask_names_physical_motor_ports(self):
         self.assertEqual(fault_ports(0b1010), "M2, M4")
 
-    def test_sensor_clock_recovers_from_pi_boot_skew_using_live_samples(self):
+    def test_raw_odometry_measurement_uses_initial_heading_and_keeps_a_full_turn(self):
+        measure = PoseMeasurement()
+        for step in range(9):
+            measure.add((-.4 * step / 8, .9 * step / 8, remainder(pi / 2 + step * pi / 4, tau)))
+        x, y, yaw = measure.result()
+        self.assertAlmostEqual(x, .9)
+        self.assertAlmostEqual(y, .4)
+        self.assertAlmostEqual(yaw, 360.)
+
+    def test_calibration_reports_signed_ports_and_separate_scale_factors(self):
+        report = calibration_report(NS(ticks=("2", "2080", "-2084", "2076", "-2080"),
+                                       forward=[(1., .8), (-1., -.8)], lateral=[(.8, 1.)], yaw=[(360., 300.)]))
+        self.assertIn("M2: 1042.00 (-2084)", report)
+        self.assertIn("Median of four ports: 1040.00", report)
+        for result in ("Forward X: multiply the reported odometry by 1.25000",
+                       "Lateral Y: multiply the reported odometry by 0.80000",
+                       "Yaw: multiply the reported odometry by 1.20000"):
+            self.assertIn(result, report)
+        for pair in ((1., 0.), (1., -1.), (1., float('nan')), (float('inf'), 1.)):
+            with self.assertRaises(ValueError):
+                odometry_scale(*pair)
+        with self.assertRaises(ValueError):
+            calibration_report(NS(ticks=("0", "1", "2", "3", "4"), forward=None, lateral=None, yaw=None))
+
+    def test_sensor_clock_rejects_progressing_delayed_samples(self):
         clock = LiveSensorClock()
         billion = 1_000_000_000
         capture = 100 * billion
@@ -113,8 +157,8 @@ class SensorTests(unittest.TestCase):
         self.assertFalse(clock.align(header_at(capture + 160_000_000), receive + 8_000_000, 8_000_000))
         self.assertFalse(clock.align(header_at(capture + 240_000_000), receive + 240_000_000, 240_000_000))
         sample = header_at(capture + 410_000_000)
-        self.assertTrue(clock.align(sample, receive + 410_000_000, 410_000_000))
-        self.assertEqual(stamp_ns(sample), receive + 410_000_000)
+        self.assertFalse(clock.align(sample, receive + 410_000_000, 410_000_000))
+        self.assertEqual(stamp_ns(sample), capture + 410_000_000)
         self.assertFalse(clock.align(header_at(capture), receive + 2 * billion, 2 * billion))
         sample = header_at(receive + 2 * billion)
         self.assertTrue(clock.align(sample, receive + 2 * billion, 2 * billion))

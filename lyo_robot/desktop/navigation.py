@@ -23,8 +23,22 @@ class NavigationMixin:
     """Handle AMCL, Nav2 planning and test drive events."""
 
     def drive_controls(self):
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin=20,
-                        valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=2,
+                        valign=Gtk.Align.START, halign=Gtk.Align.CENTER)
+        self.manual_stop_reason = ""
+        speed_row = Gtk.Box(spacing=10)
+        speed_row.pack_start(Gtk.Label(label="Tốc độ lái tay"), False, False, 0)
+        self.manual_speed = Gtk.ComboBoxText()
+        self.manual_speed.get_style_context().add_class("lyo-combo")
+        for value, label in (("0.05", "Chậm · 5 cm/s"), ("0.15", "Vừa · 15 cm/s"),
+                             ("0.25", "Nhanh · 25 cm/s")):
+            self.manual_speed.append(value, label)
+        self.manual_speed.set_active_id("0.15")
+        self.manual_speed.get_accessible().set_name("Tốc độ lái tay")
+        self.manual_speed.set_tooltip_text("Áp dụng cho tiến/lùi. Đi ngang tối đa 12 cm/s. Nav2 giữ tốc độ riêng.")
+        self.manual_speed.connect("changed", lambda _: self.release_joy())
+        speed_row.pack_start(self.manual_speed, True, True, 0)
+        panel.pack_start(speed_row, False, False, 0)
         grid = Gtk.Grid(row_spacing=8, column_spacing=8, halign=Gtk.Align.CENTER)
         for label, col, row, axes in (
             ("Tiến", 1, 0, (0, 0.5, 0)), ("Lùi", 1, 2, (0, -0.5, 0)),
@@ -49,6 +63,11 @@ class NavigationMixin:
             self.drive_enable.set_sensitive(False)
             self.drive_enable.connect("toggled", self.toggle_manual_drive)
             panel.pack_start(self.drive_enable, False, False, 0)
+            self.camera_deadman = Gtk.CheckButton(label="Dừng khi mất hình camera")
+            self.camera_deadman.set_active(True)
+            self.camera_deadman.set_tooltip_text("Mất ảnh mới quá 0,8 giây sẽ dừng và khóa lái. Tắt khi thử xe bằng quan sát trực tiếp.")
+            self.camera_deadman.connect("toggled", lambda _: self.stop_manual_drive())
+            panel.pack_start(self.camera_deadman, False, False, 0)
             encoders = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             heading = Gtk.Label(label="Xung encoder tích lũy")
             heading.get_style_context().add_class("lyo-muted")
@@ -72,11 +91,14 @@ class NavigationMixin:
         return panel
 
     def press_joy(self, axes):
+        if self.auto_mode:
+            self.stop_manual_drive()
+            return
         if self.drive_link:
             now = monotonic()
-            if self.drive_link.can_move(now):
+            if self.drive_link.can_move(now) and self.manual_camera_ready(now):
                 self.joy_axes = axes
-                self.drive_link.send(joy_velocity(axes), now)
+                self.drive_link.send(self.manual_velocity(axes), now)
             return
         if not self.runtime.owned("navigation") and not self.external("navigation", set()):
             self.joy_status.set_text("Khởi động nhóm AMCL và Nav2 thử tại chỗ.")
@@ -84,10 +106,16 @@ class NavigationMixin:
         self.joy_axes = axes
         self.send_joy(axes, True)
 
+    def manual_velocity(self, axes):
+        speed = float(self.manual_speed.get_active_id() or "0.05")
+        if self.drive_link:
+            speed = min(speed, self.drive_link.status.get("max_linear", .12))
+        return joy_velocity(axes, speed)
+
     def send_joy(self, axes, enabled):
         self.last_joy = monotonic()
         message = Twist()
-        message.linear.x, message.linear.y, message.angular.z = joy_velocity(axes) if enabled else STOP
+        message.linear.x, message.linear.y, message.angular.z = self.manual_velocity(axes) if enabled else STOP
         self.drive_preview_pub.publish(message)
         self.receive_joy(message)
 
@@ -110,9 +138,10 @@ class NavigationMixin:
         if not toggle.get_active():
             self.joy_axes = None
             self.drive_link.disarm()
-        elif self.mode != "drive" or not self.drive_link.arm():
+        elif self.mode != "drive" or not self.manual_camera_ready(monotonic()) or not self.drive_link.arm():
             toggle.set_active(False)
         else:
+            self.manual_stop_reason = ""
             if self.runtime.simulation:
                 self.cancel_sim_navigation()
             self.stop_all.set_sensitive(True)
@@ -133,23 +162,35 @@ class NavigationMixin:
             if self.joy_axes is not None and now - self.last_joy >= .10:
                 self.send_joy(self.joy_axes, True)
             return
-        velocity = joy_velocity(self.joy_axes) if self.joy_axes is not None else STOP
+        if link.lease and self.mode == "drive" and not self.manual_camera_ready(now):
+            self.stop_manual_drive()
+            self.manual_stop_reason = "Đã dừng vì mất hình camera. Chờ ảnh mới rồi bật lái lại."
+            return
+        velocity = self.manual_velocity(self.joy_axes) if self.joy_axes is not None else STOP
         if not link.tick(now, velocity) and self.drive_enable.get_active():
             self.stop_manual_drive()
+
+    def manual_camera_ready(self, now):
+        return not self.camera_deadman.get_active() or (self.frame is not None and now - self.frame_time < .8)
 
     def refresh_manual_drive(self, now):
         link = self.drive_link
         if not link:
             return
-        self.drive_enable.set_sensitive(bool(link.lease) or link.available(now))
+        self.drive_enable.set_sensitive(bool(link.lease) or (link.available(now) and self.manual_camera_ready(now)))
         encoder_fault = link.status.get("encoder_fault_ports", 0)
         if now - link.status_at >= STATUS_TIMEOUT:
             status = "Đang chờ kết nối với bo."
         elif type(encoder_fault) is int and 0 < encoder_fault <= 0xF:
-            status = f"Đã khóa lái · encoder {fault_ports(encoder_fault)} không phản hồi."
+            status = (f"Đã dừng · {fault_ports(encoder_fault)} bị kẹt hoặc không có xung. "
+                      "Kiểm tra bánh và dây encoder, rồi khởi động lại bo.")
         elif not link.connected(now):
             status = ("Đang chờ odometry từ MicroROS." if link.mode == "microros"
                       else "Đang chờ dữ liệu encoder.")
+        elif self.manual_stop_reason:
+            status = self.manual_stop_reason
+        elif not self.manual_camera_ready(now):
+            status = "Chờ hình camera trước khi bật lái."
         elif link.can_move(now):
             if link.status.get("blocked"):
                 status = "Xe giả lập đã chạm vật cản. Nhả nút để chọn hướng khác."

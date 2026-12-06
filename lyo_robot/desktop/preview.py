@@ -16,8 +16,8 @@ from ..ros_runtime import stamp_ns
 from ..topics import DEPTH, RGB, RGB_PREVIEW, STABLE_SCAN
 from ..vision.color_line import sample_hsv
 from . import MAP_VIEWS
-from .geometry import (grid_to_world, map_pixels, map_scale_bar, orientation_yaw, preview_paths,
-                       project_cloud, sample_cloud, world_to_grid)
+from .geometry import (cloud_pixels, grid_to_world, map_pixels, map_scale_bar, orientation_yaw,
+                       preview_paths, sample_cloud, world_to_grid)
 from .toolkit import Gdk, GdkPixbuf, GLib, Pango, PangoCairo
 
 class PreviewMixin:
@@ -78,7 +78,19 @@ class PreviewMixin:
         if count:
             low, high = np.percentile(points, (2, 98), axis=0)
             self.cloud = (count, points - (low + high) / 2, colors, max(float(np.linalg.norm(high - low)), .4))
+            self.cloud_has_rgb = any(field.name in ("rgb", "rgba") for field in message.fields)
             self.preview.queue_draw()
+
+    def receive_grid_cloud(self, message):
+        # Keep compatibility with ORB-SLAM2 and older external RTAB-Map sessions.
+        if (message.header.frame_id == "lyo_orb_map"
+                or monotonic() - getattr(self, "dense_cloud_at", -100.) > 5.):
+            self.receive_cloud(message)
+
+    def receive_dense_cloud(self, message):
+        if message.width and not self.runtime.owned("orbslam2"):
+            self.receive_cloud(message)
+            self.dense_cloud_at = monotonic()
 
     def change_view(self, mode):
         if not mode or mode == self.mode:
@@ -94,7 +106,7 @@ class PreviewMixin:
             self.pose_tool = None
             self.resume_selection = None
             self.notice.set_text("")
-        camera_view = self.mode not in (*MAP_VIEWS, "drive")
+        camera_view = self.mode not in MAP_VIEWS
         if self.mode != "camera":
             self.camera_status.set_text("")
         self.preview_rate.set_text("")
@@ -123,11 +135,17 @@ class PreviewMixin:
             self.tf_listener.unregister()
             self.scan_feed = self.tf_listener = self.tf_buffer = self.scan = None
         if self.mode == "map3d" and self.cloud_feed is None:
-            self.cloud_feed = self.node.create_subscription(PointCloud2, "/x3_rgbd/cloud_map",
-                                                            self.receive_cloud, self.map_qos)
+            self.dense_cloud_at = -100.
+            self.cloud_feed = [
+                self.node.create_subscription(PointCloud2, "/x3_rgbd/cloud_map",
+                                              self.receive_grid_cloud, self.map_qos),
+                self.node.create_subscription(PointCloud2, "/x3_rgbd/cloud_rgb",
+                                              self.receive_dense_cloud, self.map_qos),
+            ]
             self.next_map_request = 0.0
         elif self.mode != "map3d" and self.cloud_feed is not None:
-            self.node.destroy_subscription(self.cloud_feed)
+            for feed in self.cloud_feed:
+                self.node.destroy_subscription(feed)
             self.cloud_feed = None
         self.select_vision()
         self.preview.queue_draw()
@@ -178,10 +196,13 @@ class PreviewMixin:
             self.preview_frame(message)
 
     def preview_frame(self, message):
-        if self.mode in (*MAP_VIEWS, "drive"):
+        if self.mode in MAP_VIEWS:
             return False
         now = monotonic()
         stamp = stamp_ns(message.header)
+        age = (self.node.get_clock().now().nanoseconds - stamp) / 1e9
+        if not stamp or not -.25 <= age <= .8:
+            return False
         if stamp <= self.frame_stamp and now - self.frame_time < 1:
             return False
         try:
@@ -210,7 +231,8 @@ class PreviewMixin:
                 self.draw_grid(context, width, height)
             return
         frame = self.line_sample or self.frame
-        if frame is None or (self.line_sample is None and monotonic() - self.frame_time > 3):
+        timeout = .8 if self.mode == "drive" else 3.
+        if frame is None or (self.line_sample is None and monotonic() - self.frame_time > timeout):
             self.image_zone = None
             self.draw_placeholder(context, width, height, "Đang chờ ảnh")
             return
@@ -412,16 +434,16 @@ class PreviewMixin:
             self.draw_placeholder(context, width, height, "Đang chờ bản đồ RGB-D")
             return
         _, points, colors, extent = self.cloud
-        x, y, order = project_cloud(points, *self.cloud_rotation)
         scale = 0.92 * min(width, height) / extent * self.map_zoom["map3d"]
-        offset_x, offset_y = self.map_pan["map3d"]
-        x = x * scale + width / 2 + offset_x
-        y = height / 2 + offset_y - y * scale
-        for index in order:
-            color = colors[index]
-            context.set_source_rgb(*color)
-            context.rectangle(x[index], y[index], 2.4, 2.4)
-            context.fill()
+        key = (id(points), width, height, self.cloud_rotation, scale, self.map_pan["map3d"])
+        if getattr(self, "cloud_render_key", None) != key:
+            pixels = cloud_pixels(points, colors, self.cloud_rotation, width, height, scale,
+                                  self.map_pan["map3d"])
+            self.cloud_surface = cairo.ImageSurface.create_for_data(pixels, cairo.FORMAT_ARGB32,
+                                                                   width, height, pixels.strides[0])
+            self.cloud_render_key = key
+        context.set_source_surface(self.cloud_surface, 0, 0)
+        context.paint()
 
     def draw_overlay(self, context, width, height, scale):
         observation = self.values.get(self.mode)

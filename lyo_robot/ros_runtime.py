@@ -117,41 +117,14 @@ def stamp_ns(header):
 
 
 class LiveSensorClock:
-    """Translate a stable remote clock offset after observing a progressing stream."""
+    """Accept progressing sensor timestamps from clocks synchronized with Ubuntu."""
 
     def __init__(self):
-        self.offset = 0
-        self.candidate = None
+        self.last_source = 0
 
     def align(self, header, now, arrival):
         source = stamp_ns(header)
-        if source <= 0:
+        if source <= self.last_source or not -250_000_000 <= now - source <= 750_000_000:
             return False
-        lag = now - source
-        if self.offset and -250_000_000 <= lag - self.offset <= 750_000_000:
-            corrected = source + self.offset
-            header.stamp.sec, header.stamp.nanosec = divmod(corrected, 1_000_000_000)
-            self.candidate = None
-            return True
-        if -250_000_000 <= lag <= 750_000_000:
-            self.offset = 0
-            self.candidate = None
-            return True
-
-        # A single old message or a queued burst is insufficient to set an offset.
-        if self.candidate is not None:
-            start, received, best = self.candidate
-            elapsed = arrival - received
-            source_elapsed = source - start
-            if 0 < source_elapsed and abs(source_elapsed - elapsed) <= 80_000_000 and elapsed < 1_000_000_000:
-                best = min(best, lag)
-                if elapsed < 140_000_000:
-                    self.candidate = start, received, best
-                    return False
-                self.offset = best
-                self.candidate = None
-                corrected = source + best
-                header.stamp.sec, header.stamp.nanosec = divmod(corrected, 1_000_000_000)
-                return True
-        self.candidate = source, arrival, lag
-        return False
+        self.last_source = source
+        return True

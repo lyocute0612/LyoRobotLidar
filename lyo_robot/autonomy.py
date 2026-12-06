@@ -18,7 +18,7 @@ def number(value):
     return type(value) in (float, int) and isfinite(value)
 
 
-def sectors(scan, yaw=0.):
+def sectors(scan, yaw=0., x=0., y=0.):
     """Use body-frame angles and retain sectors with known clear beams."""
     distances = [[], [], [], []]  # front, left, rear, right
     has_return = False
@@ -30,7 +30,9 @@ def sectors(scan, yaw=0.):
         else:
             continue
         angle = remainder(scan.angle_min + index * scan.angle_increment + yaw, 2 * pi)
-        distances[round(angle / (pi / 2)) % 4].append(distance)
+        px, py = x + distance * cos(angle), y + distance * sin(angle)
+        angle = atan2(py, px)
+        distances[round(angle / (pi / 2)) % 4].append(hypot(px, py))
     return tuple(min(values) if values and has_return else None for values in distances)
 
 

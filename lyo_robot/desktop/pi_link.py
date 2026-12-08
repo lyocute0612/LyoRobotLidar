@@ -3,12 +3,18 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 from ipaddress import IPv4Address
 from threading import Thread
 from time import monotonic
 
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
+
 from ..microros_odometry import NODE_NAME as MICROROS_ODOM_NODE
 from ..drive import drive_topic
+from ..connection import ConnectionRetry
+from ..ros_runtime import stamp_ns
 from .lidar_mount import MountEditor
 from .toolkit import Gtk, GLib
 
@@ -75,6 +81,15 @@ class PiLink:
         self.switching = False
         self.drive_requested = False
         self.drive_error = None
+        self.drive_retry = ConnectionRetry(3.)
+        self.odom_retry = ConnectionRetry(3.)
+        self.next_network_check = 0.
+        self.checking_network = False
+        self.clock_age = None
+        self.clock_at = -100.
+        if parent.runtime.microros_odom:
+            parent.node.create_subscription(Odometry, '/odom_raw', self.observe_clock,
+                                            qos_profile_sensor_data)
         self.button = parent.button("Kết nối Pi 5", self.connect)
         self.button.set_tooltip_text("Kết nối Pi 5, cảm biến và đầu nối lái MicroROS")
         self.panel = Gtk.Popover.new(self.button)
@@ -103,30 +118,65 @@ class PiLink:
         self.connect(None)
         self.mount_editor.open()
 
-    def connect(self, _):
+    def observe_clock(self, message):
+        if stamp_ns(message.header) > 0:
+            self.clock_age = (self.parent.node.get_clock().now().nanoseconds - stamp_ns(message.header)) / 1e9
+            self.clock_at = monotonic()
+
+    def pause(self):
+        self.drive_retry.pause()
+        self.odom_retry.pause()
+        self.drive_requested = False
+        self.drive_error = None
+        self.parent.runtime.stop('drive-connector')
+        self.parent.runtime.stop('board-odom')
+
+    def connect(self, _, show=True):
+        self.drive_retry.request()
+        self.odom_retry.request()
+        self.drive_error = None
+        self.check_network()
+        self.refresh()
+        if show:
+            self.panel.show_all()
+            self.panel.popup()
+        return False
+
+    def check_network(self):
+        if self.checking_network or self.parent.closing:
+            return
+        self.checking_network = True
+        self.next_network_check = monotonic() + 8.
         self.result = None
         self.deadline = monotonic() + 6.
         self.drive_requested = bool(self.parent.runtime.microros_odom and self.parent.drive_link
                                     and self.parent.drive_link.mode == "microros")
-        self.drive_error = None
         if self.drive_requested:
             self.parent.runtime.errors.pop("drive-connector", None)
-        self.drive_deadline = monotonic() + 12.
-        self.refresh()
-        self.panel.show_all()
-        self.panel.popup()
         deadline = self.deadline
 
         def check():
-            assigned = ipv4_addresses()
-            available, active_wifi = wifi_profiles()
-            active = "10.42.51.1" in assigned
-            GLib.idle_add(self.receive, deadline, None, available, active, active_wifi)
-            address = find_pi(assigned)
-            if address:
+            try:
+                # Only starts an installed, unprivileged, read-only clock server.
+                service = Path.home() / '.config/systemd/user/lyo-clock.service'
+                if service.is_file():
+                    subprocess.run(['systemctl', '--user', 'start', 'lyo-clock.service'],
+                                   capture_output=True, timeout=3)
+                assigned = ipv4_addresses()
+                available, active_wifi = wifi_profiles()
+                active = "10.42.51.1" in assigned
+                address = find_pi(assigned)
                 GLib.idle_add(self.receive, deadline, address, available, active, active_wifi)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                GLib.idle_add(self.finish_network_check)
 
         Thread(target=check, daemon=True).start()
+
+    def finish_network_check(self):
+        self.checking_network = False
+        return False
 
     def receive(self, deadline, address, demo_available, active, active_wifi):
         if deadline == self.deadline and not self.parent.closing:
@@ -178,37 +228,47 @@ class PiLink:
         self.parent.background(["nmcli", "--wait", "20", "connection", action, "id", profile], 23, finished)
 
     def refresh(self):
+        if self.parent.closing:
+            return
         lidar = self.parent.fresh("lidar")
         camera = self.parent.fresh("camera") or self.parent.fresh("camera_preview")
         odometry = self.parent.fresh("odom")
         link = self.parent.drive_link
         runtime = self.parent.runtime
+        now = monotonic()
+        clock_wait = (now - self.clock_at < 2. and self.clock_age is not None
+                      and not -.25 <= self.clock_age <= .4)
+        if self.drive_retry.enabled and not self.switching and not (link and link.lease):
+            if now >= self.next_network_check:
+                self.check_network()
+            if (runtime.microros_odom and not runtime.owned('board-odom')
+                    and not self.parent.node.count_publishers('/odom')
+                    and self.odom_retry.due(now, busy=runtime.stopping('board-odom'))):
+                runtime.start('board-odom', None)
         drive_text = "chưa bật"
         if link and link.mode == "microros":
-            now = monotonic()
             if link.connected(now):
+                self.drive_error = None
                 drive_text = "đang sử dụng" if link.lease else "sẵn sàng · bật Cho phép lái để chạy"
                 self.drive_requested = False
-            elif self.drive_requested:
-                error = runtime.errors.get("drive-connector")
-                if error or now >= self.drive_deadline:
-                    self.drive_error = error or "Chưa nhận phản hồi bo. Kiểm tra Agent và USB rồi bấm kết nối lại."
-                    self.drive_requested = False
-                    runtime.stop("drive-connector")
-                elif not runtime.owned("drive-connector") and not runtime.stopping("drive-connector"):
+            elif self.drive_retry.enabled:
+                if self.drive_retry.due(now, busy=(runtime.owned('drive-connector')
+                                                  or runtime.stopping('drive-connector'))):
                     existing = self.parent.node.count_publishers(drive_topic("microros", "status"))
                     if not existing and odometry:
                         if self.parent.node.count_publishers("/cmd_vel"):
                             self.drive_error = "Có đầu phát lệnh lái khác. Dừng đầu phát đó rồi kết nối lại."
-                            self.drive_requested = False
                         elif not runtime.start("drive-connector", None):
                             self.drive_error = runtime.errors.get("drive-connector", "Không mở được đầu nối lái.")
-                            self.drive_requested = False
-                drive_text = "đang kết nối"
+                        else:
+                            self.drive_error = None
+                drive_text = "đang chờ · tự kết nối khi bo sẵn sàng"
+                if clock_wait:
+                    drive_text = "đợi đồng bộ giờ với Ubuntu"
             if self.drive_error:
                 drive_text = self.drive_error
-            elif not link.connected(now) and not self.drive_requested:
-                drive_text = "chưa sẵn sàng · bấm Kết nối Pi 5 để thử lại"
+            elif not link.connected(now) and not self.drive_retry.enabled:
+                drive_text = "đã tạm dừng · bấm Kết nối Pi 5 để nối lại"
         sources = self.parent.node.get_publishers_info_by_topic("/odom")
         configured = "MicroROS" if self.parent.runtime.microros_odom else "RF2O trên Ubuntu"
         if len(sources) > 1:
@@ -225,11 +285,13 @@ class PiLink:
                            f"Orbbec · {'có hình' if camera else 'đang chờ'}\n"
                            f"Odometry · {odom_text}\n"
                            f"Lái MicroROS · {drive_text}")
+        if clock_wait:
+            self.rows.set_text(self.rows.get_text() + f"\nGiờ cảm biến · lệch {self.clock_age:+.2f} giây, đang chờ đồng bộ")
         if self.result or odometry:
             self.headline.set_text(f"Pi 5 phản hồi mạng · {self.result}" if self.result
                                    else "Đã nhận odometry từ Pi 5")
             waiting = not (lidar and camera and odometry) or len(sources) != 1
-            self.hint.set_text("Nếu vừa đổi mạng, bật lại Pi sau khi Ubuntu đã vào mạng đích." if waiting else "")
+            self.hint.set_text("Lyo sẽ tự nối lại khi Pi sẵn sàng. Kiểm tra hai máy cùng mạng." if waiting else "")
         elif monotonic() < self.deadline:
             self.headline.set_text("Đang tìm Pi 5…")
             self.hint.set_text("")

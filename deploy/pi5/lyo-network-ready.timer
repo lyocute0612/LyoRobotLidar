@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry Lyo sensors that were unavailable during boot
+
+[Timer]
+OnBootSec=15
+OnUnitInactiveSec=15
+Unit=lyo-network-ready.service
+
+[Install]
+WantedBy=timers.target

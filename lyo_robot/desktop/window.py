@@ -181,6 +181,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
         self.connect("delete-event", self.close_requested)
         self.connect("destroy", self.release_ros)
         self.connect("focus-out-event", lambda *_: self.stop_manual_drive())
+        if self.pi_link:
+            GLib.idle_add(self.pi_link.connect, None, False)
 
     def mark(self, key):
         self.last[key] = monotonic()
@@ -376,6 +378,8 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
             self.stop_autonomy()
         if group in (None, "navigation"):
             self.stop_manual_drive()
+        if group is None and self.pi_link:
+            self.pi_link.pause()
         if self.new_map_phase and group in (None, "mapping2d"):
             return
         if group in (None, "mapping2d") and self.checkpoint_before_stop(lambda: self.stop_running_groups(group)):
@@ -483,7 +487,7 @@ class ControlWindow(LayoutMixin, PreviewMixin, MapFilesMixin, NavigationMixin, A
 
     def refresh(self):
         normal = set(self.node.get_node_names())
-        if self.pi_link and self.pi_link.panel.get_visible():
+        if self.pi_link:
             self.pi_link.refresh()
         self.update_sensor_status(self.lidar_status, "LiDAR", self.fresh("lidar"))
         if not self.fresh("lidar") and self.fresh("lidar_empty"):

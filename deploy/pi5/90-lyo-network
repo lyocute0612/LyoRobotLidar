@@ -1,0 +1,7 @@
+#!/bin/sh
+# NetworkManager invokes this as root. Queue a debounced service, never block NM.
+case "$2" in
+    up|down|dhcp4-change|connectivity-change)
+        systemctl --no-block restart lyo-network-ready.service
+        ;;
+esac

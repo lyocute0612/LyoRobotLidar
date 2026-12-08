@@ -37,6 +37,8 @@ Bản chỉnh khởi động đã thử trên xe ngày 04/12/2026. Bốn bánh q
 
 ## Biên dịch trên Ubuntu
 
+Nếu Pi đã cài bộ tự phục hồi kết nối Lyo, trước khi dừng Agent để đọc/ghi flash phải tạo `/run/lyo-maintenance` và dừng `lyo-network-ready.timer` cùng service. Nếu bỏ qua, bộ phục hồi có thể mở lại Agent và chiếm cổng serial. Khi bảo trì xong, bỏ cờ và bật lại timer theo [hướng dẫn bảo trì kết nối](../../deploy/time-sync/README.md#bảo-trì-firmware-hoặc-chủ-động-dừng-container). Biên dịch trên Ubuntu không cần dừng các dịch vụ Pi.
+
 Tải `Samples.zip` từ mục **Firmware And Code**. Cài và kích hoạt ESP-IDF **v5.1.2** cho đích **ESP32-S3**, rồi mở terminal tại thư mục này. Các tệp biên dịch và thư viện của hãng nằm trong thư mục làm việc riêng. [Hướng dẫn Espressif](https://docs.espressif.com/projects/esp-idf/en/v5.1.2/esp32s3/get-started/linux-macos-setup.html)
 
 ```bash

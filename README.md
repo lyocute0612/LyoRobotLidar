@@ -202,7 +202,9 @@ Bài thử phần cứng dùng Pi 5 với hai container cảm biến đã chuẩ
 
 Từ thư mục dự án, chạy `python3 rosmaster_x3.py app --work-dir "$LYO_WORK"`. Khi mở terminal mới, đặt lại `LYO_ROOT` và `LYO_WORK` như ở mục 1. Trên máy đã cài biểu tượng **LyoRobotLidar**, có thể mở bằng biểu tượng đó.
 
-Lyo mặc định dùng odometry và bảng lái của bo MicroROS ESP32-S3 khi mở cho xe thật. Bấm **Kết nối Pi 5** để Lyo tự mở đầu nối điều khiển trên Ubuntu sau khi nhận odometry của bo. Dòng **Lái MicroROS** báo sẵn sàng thì vào bảng lái và bấm **Cho phép lái bo MicroROS**. Nếu đã có đầu nối chạy từ terminal, Lyo dùng kết nối đó. Đầu nối do app mở được đóng khi dừng tất cả hoặc đóng Lyo. Để dùng Lyo chỉ với LiDAR, mở app với `--odom-source rf2o`.
+Lyo mặc định dùng odometry và bảng lái của bo MicroROS ESP32-S3 cho xe thật. Khi mở app, Lyo tự tìm Pi và mở đầu nối điều khiển sau khi có dữ liệu hợp lệ; Pi lên muộn thì app tiếp tục chờ và thử lại. Nút **Kết nối Pi 5** dùng để xem tình trạng mạng/giờ/cảm biến hoặc nối lại sau **Dừng tất cả**. Khi **Lái MicroROS** sẵn sàng, người dùng mới bấm **Cho phép lái bo MicroROS** để lái. Tự kết nối không tự chạy xe. Đầu nối do app mở được đóng khi dừng tất cả hoặc đóng Lyo. Để dùng Lyo chỉ với LiDAR, mở app với `--odom-source rf2o`.
+
+Để đồng bộ giờ tự động cả khi không có Internet, cài nguồn giờ người dùng trên Ubuntu và Chrony client trên Pi theo [hướng dẫn đồng bộ giờ và kết nối tự động](deploy/time-sync/README.md). Trên cặp máy đã cài, chỉ cần mở Lyo và bật Pi trong cùng mạng; không cần SSH để sửa giờ mỗi lần.
 
 Để tạo biểu tượng trên Ubuntu, chạy một lần từ thư mục dự án.
 
@@ -587,6 +589,7 @@ x3-slam-test.png
 git add -- README.md VALIDATION.md rosmaster_x3.py x3-slam-test.yaml x3-slam-test.png \
   ':(glob)lyo_robot/**/*.py' ':(glob)tests/*.py' \
   ':(glob)deploy/pi5/lyo-microros-autostart.*' \
+  ':(glob)deploy/time-sync/*' ':(glob)deploy/pi5/lyo-network-ready.*' deploy/pi5/90-lyo-network \
   ':(glob)firmware/microros_x3/main/*' firmware/microros_x3/tests/drive_sim.c \
   firmware/microros_x3/{README.md,CMakeLists.txt,partitions.csv,prepare_vendor.py,sdkconfig.defaults,imu_i2c.c}
 git status --short

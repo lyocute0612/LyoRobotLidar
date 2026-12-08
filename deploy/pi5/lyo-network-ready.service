@@ -1,0 +1,16 @@
+[Unit]
+Description=Lyo sensors after LAN/Wi-Fi address changes
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target chrony.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/local/libexec/lyo-network-ready
+TimeoutStartSec=100
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
